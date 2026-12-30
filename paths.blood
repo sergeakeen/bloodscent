@@ -1,0 +1,55 @@
+/// Path handling that treats `\` as a separator on Windows, where `std.path` splits on `/` only.
+namespace bloodscent
+
+priv fn is_separator(b: u8, windows: bool) -> bool { b == '/' || (windows && b == '\\') }
+
+/// The folder holding `path`; `.` when the path names none.
+pub fn folder_of(path: str, windows: bool) -> str {
+    let cut: Option<u64> = .None
+    for i in 0..path.len() { if is_separator(path.byte(i), windows) { cut = .Some(i) } }
+    let .Some(at) = cut else { return "." }
+    // Keep the separator of a root: `/` or `C:\`.
+    if at == 0 || (windows && at == 2 && path.byte(1) == ':') { return path[0..at + 1].clone() }
+    path[0..at].clone()
+}
+
+/// `name` inside `dir`, with the system's own separator.
+pub fn inside(dir: str, name: str, windows: bool) -> str {
+    let out = dir.clone()
+    if out.len() > 0 && !is_separator(out.byte(out.len() - 1), windows) { out.push(if windows { "\\" } else { "/" }) }
+    out.push(name)
+    out
+}
+
+pub fn on_windows() -> bool { std.os.target() is .Windows }
+
+/// The one spelling of a full path. On Windows `d:` means whatever folder of that drive a program is
+/// in, so it becomes `D:\`; the drive is a capital, `/` is `\`, and nothing but a drive ends in one.
+pub fn one_spelling(path: str, windows: bool) -> str {
+    if !windows { return path.clone() }
+    let out = path.replace("/", "\\")
+    if out.len() >= 2 && out.byte(1) == ':' {
+        let drive = std.text.ascii_upper_str(out[0..1].clone())
+        let rest = out[1..out.len()].clone()
+        out = "$drive$rest"
+        if out.len() == 2 { out.push("\\") }
+    }
+    while out.len() > 3 && out.ends_with("\\") { out = out[0..out.len() - 1].clone() }
+    out
+}
+
+/// The full path of what a person typed. On Windows also with the upper and lower case the folders
+/// really have, so one file can't be listed under two names.
+pub fn full_path(typed: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = one_spelling(std.sys.Fs.resolve(typed)?, on_windows())
+    if !on_windows() || path.len() < 4 || path.byte(1) != ':' || path.byte(2) != '\\' { return path }
+    let out = path[0..3].clone()
+    let rest = path[3..path.len()].clone()
+    for part in rest.split("\\") {
+        let name = part.clone()
+        let low = std.text.lower(part)
+        for e in std.sys.Fs.list(out) catch { _ => [] } { if std.text.lower(e.name) == low { name = e.name.clone(); break } }
+        out = inside(out, name, true)
+    }
+    out
+}

@@ -1,0 +1,76 @@
+namespace bloodscent.window
+
+priv fn texts(lines: Vec<Vec<Piece>>) -> str {
+    let out = ""
+    for l in lines {
+        for p in l {
+            if p.space_before { out.push(" ") }
+            out.push(if p.marked { "[${p.text}]" } else { p.text.clone() })
+        }
+        out.push("|")
+    }
+    out
+}
+
+test "excerpts break between words and keep their marks and punctuation" {
+    let e = "новый \u{1}договор\u{2}, подписан вчера"
+    let wide = lines_of(e, 1000.0, 1.0, 3, { t => t.char_count().to_f32() })
+    assert texts(wide) == "новый [договор], подписан вчера|"
+    let narrow = lines_of(e, 15.0, 1.0, 3, { t => t.char_count().to_f32() })
+    assert texts(narrow) == "новый [договор],|подписан вчера|"
+    assert lines_of(e, 1.0, 1.0, 2, { t => t.char_count().to_f32() }).len() == 2
+    assert lines_of("", 10.0, 1.0, 3, { t => t.char_count().to_f32() }).len() == 0
+}
+
+priv fn hit(doc: i64) -> bloodscent.Hit {
+    bloodscent.Hit { doc, path: "/x/$doc.txt", name: "$doc.txt", kind: "text", mtime: 0, revision: "", complete: true, count: 1, matches: [bloodscent.Match { passage: 1, page: 0, line: 1, heading: "", excerpt: "b", text: "b" }] }
+}
+
+priv fn answer(seq: u64, move hits: Vec<bloodscent.Hit>) -> bloodscent.News {
+    .Found { seq, found: bloodscent.Found { files: hits.len(), hits, complete: true }, problem: "", us: 1 }
+}
+
+test "an older answer never replaces a newer one, and the chosen file stays chosen" {
+    let s = State { query: "b", seq: 2 }
+    let _ = hear(mut s, answer(2, [hit(1), hit(2), hit(3)]))
+    let _ = hear(mut s, answer(1, []))
+    assert s.hits.len() == 3 && s.answered == 2
+    choose(mut s, 2)
+    let _ = hear(mut s, answer(3, [hit(9), hit(3)]))
+    assert s.chosen == 1
+    choose(mut s, 7)
+    assert s.chosen == 1
+}
+
+test "choosing a file scrolls the list only when it is out of view" {
+    let s = State { hits: [hit(1), hit(2), hit(3), hit(4)], left: Bar { at: 0.0, most: 100.0, view: ROW * 2.0 } }
+    choose(mut s, 1)
+    assert s.goto_left is .None
+    choose(mut s, 3)
+    assert s.goto_left == .Some(ROW * 2.0)
+}
+
+test "the scroll bar shows the share in view and where it is" {
+    assert thumb_of(Bar { at: 0.0, most: 0.0, view: 500.0 }) is .None
+    assert thumb_of(Bar { at: 250.0, most: 500.0, view: 500.0 }) == .Some((250.0, 125.0))
+    assert thumb_of(Bar { at: 99_500.0, most: 99_500.0, view: 500.0 }) == .Some((32.0, 468.0))
+}
+
+test "a changed index repeats the search, an unchanged one doesn't" {
+    let s = State { query: "b" }
+    assert hear(mut s, .Current { files: 3, folders: ["/x"], read: 1, removed: 0, ms: 1500 })
+    assert status_line(s) == "3 files in /x, up to date. Last read 1 file in 1.5 s"
+    assert !hear(mut s, .Current { files: 3, folders: ["/x"], read: 0, removed: 0, ms: 5 })
+    let _ = hear(mut s, .Reading { done: 2, total: 9 })
+    assert status_line(s) == "Updating: 2 of 9 files"
+}
+
+test "trouble doesn't look like having no folders" {
+    let s = State {}
+    let _ = hear(mut s, .Trouble { text: "in use" })
+    assert !s.ready && status_line(s) == "in use"
+}
+
+test "programs are never opened from the results" {
+    assert runs_when_opened("C:\\a\\setup.BAT") && runs_when_opened("/a/x.js") && !runs_when_opened("C:\\a.js\\report.pdf") && !runs_when_opened("README")
+}

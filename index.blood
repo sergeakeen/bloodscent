@@ -1,0 +1,419 @@
+/// The index: one SQLite file holding the folders, the files and their text.
+namespace bloodscent
+
+priv const SCHEMA_VERSION: i64 = 2
+priv const WORDS_TABLE: str = "CREATE VIRTUAL TABLE words USING fts5(name, body, tokenize='porter unicode61 remove_diacritics 2')"
+
+pub fn db_message(e: bsqlite.Error) -> str {
+    match e {
+        .Busy => "the index is in use by another bloodscent; try again when it finishes",
+        .Io | .Full => "the index file could not be read or written (is the disk full?)",
+        .Corrupt | .Truncated | .InvalidHeader => "the index file is damaged; delete it and index your folders again",
+        _ => "index error: $e",
+    }
+}
+
+/// Opens the index at `path`, creating it when it's missing.
+pub fn open_index(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let tries: u64 = 0
+    loop { try { return open_index_once(path)? } catch { bsqlite.Error.Busy => wait_turn(mut tries, 400, bsqlite.Error.Busy)?, bsqlite.Error.Io => wait_turn(mut tries, 40, bsqlite.Error.Io)?, e => fail e } }
+}
+
+/// On Windows only one can have the index open for writing, and nobody can read it meanwhile. So
+/// writers here keep it open for one group of files at a time, and everyone waits for their turn,
+/// about ten seconds in all, before saying that it's in use.
+/// On Windows a clash can also show up as a file that can't be opened or removed for an instant.
+priv fn wait_turn(mut tries: u64, most: u64, e: bsqlite.Error) needs { std.sys.Clock } fails { bsqlite.Error } {
+    tries += 1
+    if tries > most { fail e.clone() }
+    std.time.sleep(std.time.millis(25))
+}
+
+priv fn open_index_once(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let fresh = !std.sys.Fs.exists(path)?
+    if fresh {
+        let dir = folder_of(path, on_windows())
+        if !std.sys.Fs.exists(dir)? {
+            std.sys.Fs.make_dir_all(folder_of(dir, on_windows()))?
+            // The index repeats what your documents say, so only you may open its folder.
+            std.sys.Fs.create_dir_mode(dir, 448)?
+        }
+    }
+    let kept: Vec<str> = []
+    if !fresh {
+        let old = bsqlite.Database.open(path)?
+        let version = int_query(mut old, "PRAGMA user_version", []) catch { _ => 0 }
+        if version == 1 { kept = all_roots(mut old) catch { _ => [] } }
+        bsqlite.Database.close(move old)
+        // Version 1 had no passages. Its folders are kept, and their files are read again.
+        if version == 1 { for end in ["", "-wal", "-shm"] { if std.sys.Fs.exists("$path$end")? { std.sys.Fs.remove("$path$end")? } } }
+    }
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    errdefer bsqlite.Database.close(move db)
+    if fresh || int_query(mut db, "SELECT count(*) FROM sqlite_schema", [])? == 0 {
+        let _ = db.exec("PRAGMA journal_mode = WAL")?
+        let _ = db.exec("CREATE TABLE roots(path TEXT PRIMARY KEY)")?
+        let _ = db.exec("CREATE TABLE docs(id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, state INTEGER NOT NULL, note TEXT NOT NULL, rev TEXT NOT NULL)")?
+        let _ = db.exec("CREATE TABLE parts(id INTEGER PRIMARY KEY, page INTEGER NOT NULL, line INTEGER NOT NULL, heading TEXT NOT NULL)")?
+        let _ = db.exec("CREATE TABLE facts(name TEXT PRIMARY KEY, value INTEGER NOT NULL)")?
+        let _ = db.exec(WORDS_TABLE)?
+        let _ = db.exec("PRAGMA user_version = $SCHEMA_VERSION")?
+        for r in kept { add_root(mut db, r)? }
+    }
+    if int_query(mut db, "PRAGMA user_version", [])? != SCHEMA_VERSION { fail bsqlite.Error.Unsupported }
+    mend_roots(mut db, on_windows())?
+    watch_changes(mut db)?
+    db
+}
+
+/// Up to 0.5.0 one folder could be listed twice, as `D:\` and `d:`, each with all its files. Gives
+/// folders their one spelling, and files too; `index_folder` removes the second copies.
+priv fn mend_roots(mut db: bsqlite.Database, windows: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let bad: Vec<str> = []
+    for r in all_roots(mut db)? { if one_spelling(r, windows) != r { bad.push(r.clone()) } }
+    if bad.len() == 0 { return }
+    let rows = db.query("SELECT id, path FROM docs")?
+    let _ = db.exec("BEGIN")?
+    for i in 0..rows.len() {
+        let path = cell_str(rows, i, 1)
+        let right = one_spelling(path, windows)
+        if right != path { let _ = db.exec_params("UPDATE OR IGNORE docs SET path = ?1 WHERE id = ?2", [bsqlite.OwnedVal.text(right), bsqlite.OwnedVal.Int(cell_int(rows, i, 0))])? }
+    }
+    for r in bad {
+        let _ = db.exec_params("DELETE FROM roots WHERE path = ?1", [bsqlite.OwnedVal.text(r)])?
+        let _ = db.exec_params("INSERT OR IGNORE INTO roots(path) VALUES (?1)", [bsqlite.OwnedVal.text(one_spelling(r, windows))])?
+    }
+    let _ = db.exec("COMMIT")?
+}
+
+pub fn int_query(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, params)?
+    cell_int(rows, 0, 0)
+}
+
+pub fn cell_int(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 {
+    let .Some(v) = rows.cell(row, col) else { return 0 }
+    v.as_i64() ?? 0
+}
+
+pub fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str {
+    let .Some(v) = rows.cell(row, col) else { return "" }
+    match v { .Text(b) => std.text.from_utf8_lossy(b.view_of()), _ => "" }
+}
+
+pub fn cell_real(rows: bsqlite.RowSet, row: u64, col: u64) -> f64 {
+    let .Some(v) = rows.cell(row, col) else { return 0.0 }
+    match v { .Real(x) => x, .Int(n) => n.to_f64(), _ => 0.0 }
+}
+
+/// Opens an index that `open_index` has seen before, for one short change.
+priv fn open_writer(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let tries: u64 = 0
+    loop { try { return bsqlite.Database.open_rw_trusted(path)? } catch { bsqlite.Error.Busy => wait_turn(mut tries, 400, bsqlite.Error.Busy)?, bsqlite.Error.Io => wait_turn(mut tries, 40, bsqlite.Error.Io)?, e => fail e } }
+}
+
+/// Begins a change of many statements. On Windows, bsqlite looks up the names of its files again for
+/// every statement until there is a log file, so a small change goes first to make one.
+priv fn begin_changes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if on_windows() { let _ = db.exec("INSERT OR REPLACE INTO facts(name, value) VALUES ('writing', 1)")? }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+}
+
+/// Makes the index ready, adds `folders` to it and returns all of them. Closes it again.
+pub fn prepare_index(path: str, folders: [str]) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_index(path)?
+    defer bsqlite.Database.close(move db)
+    for f in folders { add_root(mut db, f)? }
+    all_roots(mut db)?
+}
+
+/// What a walk of one folder found.
+priv struct Walk {
+    priv jobs: Vec<Job>
+    /// Folders and files that could not be looked at; what the index has for them stays.
+    priv unreadable: Vec<str>
+}
+
+priv fn skip_dir(name: str) -> bool {
+    name == "node_modules" || name == "__pycache__" || name == r"$RECYCLE.BIN" || name == "System Volume Information"
+}
+
+/// Lists the files under `root` that bloodscent can read. Hidden files are left out and links aren't followed.
+priv fn walk_folder(root: str) -> Walk needs { std.sys.Fs } {
+    let found = Walk { jobs: [], unreadable: [] }
+    let stack: Vec<str> = [root.clone()]
+    while stack.try_pop() is .Some(dir) {
+        let entries = std.sys.Fs.list(dir) catch { _ => { found.unreadable.push(dir); continue } }
+        for e in entries {
+            if e.hidden || e.name.starts_with(".") { continue }
+            let path = inside(dir, e.name, on_windows())
+            if e.kind is .Dir {
+                if !skip_dir(e.name) { stack.push(path) }
+            } else if e.kind is .File {
+                let .Some(kind) = kind_of(e.name) else { continue }
+                let st = std.sys.Fs.stat(path) catch { _ => { found.unreadable.push(path); continue } }
+                found.jobs.push(Job { path, name: e.name.clone(), kind, size: st.len, mtime: st.modified.ns })
+            }
+        }
+    }
+    found
+}
+
+/// Whether `path` is `folder` or inside it.
+pub fn is_under(path: str, folder: str) -> bool {
+    if !path.starts_with(folder) { return false }
+    if path.len() == folder.len() || folder.ends_with("/") || folder.ends_with("\\") { return true }
+    let next = path.byte(folder.len())
+    next == '/' || next == '\\'
+}
+
+@derive(Copy)
+priv struct Known { priv id: i64, priv size: u64, priv mtime: i64, priv state: State }
+
+pub struct Summary {
+    pub added: u64
+    pub unchanged: u64
+    pub removed: u64
+    /// Files listed without searchable text.
+    pub failed: u64
+    /// Time spent looking for changes, without reading files.
+    pub check_ms: u64
+    pub skipped_folders: Vec<str>
+}
+
+/// Brings the index up to date with `root`: reads new and changed files, forgets deleted ones.
+/// Calls `on_wave` with the files read or removed so far and in all; it returns whether to go on. What
+/// was read before stopping stays in the index. The index is closed while folders and files are read.
+pub fn index_folder(path: str, exe: str, root: str, on_wave: (u64, u64) -> bool) -> Summary needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let found = walk_folder(root)
+    let known: Map<str, Known> = Map.new()
+    let rows = known_files(path)?
+    let gone: Vec<i64> = []
+    for i in 0..rows.len() {
+        let file = cell_str(rows, i, 0)
+        let right = one_spelling(file, on_windows())
+        if !is_under(right, root) { continue }
+        // The second copy of a file, see `mend_roots`.
+        if right != file { gone.push(cell_int(rows, i, 1)); continue }
+        known.insert(file, Known { id: cell_int(rows, i, 1), size: cell_int(rows, i, 2).to_u64(), mtime: cell_int(rows, i, 3), state: State.from_code(cell_int(rows, i, 4).to_u8()) })
+    }
+    let sum = Summary { added: 0, unchanged: 0, removed: 0, failed: 0, check_ms: 0, skipped_folders: found.unreadable.clone() }
+    let jobs: Vec<Job> = []
+    for j in move found.jobs {
+        match known.remove(j.path) {
+            .Some(k) => {
+                // The cause may have been temporary (a file in use, low memory), so these are tried again.
+                if k.size == j.size && k.mtime == j.mtime && !(k.state is .Unreadable | .Crashed) { sum.unchanged += 1; continue }
+            },
+            .None => {},
+        }
+        jobs.push(j)
+    }
+    // What is left was indexed before and wasn't seen now.
+    for file in known.keys_view() {
+        let hidden = false
+        for d in sum.skipped_folders { if is_under(file, d) { hidden = true } }
+        if hidden { continue }
+        if known.get_cloned(file) is .Some(k) { gone.push(k.id) }
+    }
+    sum.check_ms = (std.perf.now_ns() - t0) / 1_000_000
+    let total = gone.len() + jobs.len()
+    let finished: u64 = 0
+    let all = drop_docs(path, gone.view_of(), { done => sum.removed = done; finished = done; on_wave(done, total) })?
+    if !all { return sum }
+    read_all<bsqlite.Error>(exe, jobs.view_of(), { wave =>
+        // Someone may have forgotten the folder meanwhile.
+        if !store_wave(path, root, jobs.view_of(), wave.view_of())? { return false }
+        for pair in wave { if pair.1.state is .Ok { sum.added += 1 } else { sum.failed += 1 } }
+        finished += wave.len()
+        on_wave(finished, total)
+    })?
+    sum
+}
+
+priv fn known_files(path: str) -> bsqlite.RowSet needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    db.query("SELECT path, id, size, mtime, state FROM docs")?
+}
+
+/// How long one change may keep others out of the index before it lets them in, in nanoseconds:
+/// `start` is what opening it and the first document took. After each opening nothing is in memory
+/// yet, so where that is slow, a change must do more to be worth it. Always well under what
+/// `wait_turn` waits.
+priv fn hold_after(start: u64) -> u64 { std.num.min<u64>(std.num.max<u64>(start * 8, 700_000_000), 4_000_000_000) }
+
+/// Between two changes: on Windows a waiting search needs a moment to get in.
+priv fn give_way() needs { std.sys.Clock } { if on_windows() { std.time.sleep(std.time.millis(40)) } }
+
+/// Stores files that were read; `false` when `root` isn't in the index any more.
+priv fn store_wave(path: str, root: str, jobs: [Job], wave: [(u64, Extracted)]) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let done: u64 = 0
+    let tries: u64 = 0
+    while done < wave.len {
+        try {
+            let some = store_some(path, root, jobs, wave[done..wave.len])?
+            if some == 0 { return false }
+            done += some
+            tries = 0
+        } catch { bsqlite.Error.Busy => wait_turn(mut tries, 400, bsqlite.Error.Busy)?, bsqlite.Error.Io => wait_turn(mut tries, 40, bsqlite.Error.Io)?, e => fail e }
+        if done < wave.len { give_way() }
+    }
+    true
+}
+
+/// Stores the first files of `wave`, as many as fit in the time; returns how many, 0 when `root` is gone.
+priv fn store_some(path: str, root: str, jobs: [Job], wave: [(u64, Extracted)]) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let t0 = std.perf.now_ns()
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    defer bsqlite.Database.close(move db)
+    begin_changes(mut db)?
+    if int_query(mut db, "SELECT count(*) FROM roots WHERE path = ?1", [bsqlite.OwnedVal.text(root)])? == 0 { return 0 }
+    let n: u64 = 0
+    let hold: u64 = 0
+    for i in 0..wave.len {
+        let job = jobs[wave[i].0].clone()
+        // A changed file keeps its number, so `d12` stays the same document. Looked up here, since
+        // another bloodscent may have stored it meanwhile.
+        let old = db.query_params("SELECT id FROM docs WHERE path = ?1", [bsqlite.OwnedVal.text(job.path)])?
+        let id: i64 = if old.len() > 0 { cell_int(old, 0, 0) } else { 0 }
+        // The old text could be found until now.
+        if id > 0 { drop_doc(mut db, id)? }
+        store_doc(mut db, id, job, wave[i].1)?
+        n += 1
+        let spent = std.perf.now_ns() - t0
+        if n == 1 { hold = hold_after(spent) }
+        if spent > hold { break }
+    }
+    let _ = db.exec("COMMIT")?
+    n
+}
+
+/// Removes files in small groups: searches in the window needn't wait for all of them, and one
+/// change can't grow over the 1 GiB that bsqlite takes. `on_group` gets how many are done and
+/// returns whether to go on. Returns whether all are removed.
+pub fn drop_docs(path: str, ids: [i64], on_group: (u64) -> bool) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let done: u64 = 0
+    while done < ids.len() {
+        let end = std.num.min<u64>(done + 50, ids.len())
+        let tries: u64 = 0
+        loop {
+            try { done += drop_group(path, ids[done..end])?; break } catch { bsqlite.Error.Busy => wait_turn(mut tries, 400, bsqlite.Error.Busy)?, bsqlite.Error.Io => wait_turn(mut tries, 40, bsqlite.Error.Io)?, e => fail e }
+        }
+        if !on_group(done) { return false }
+        if done < ids.len() { give_way() }
+    }
+    true
+}
+
+/// Removes the first of `ids`, as many as fit in the time; returns how many.
+priv fn drop_group(path: str, ids: [i64]) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let t0 = std.perf.now_ns()
+    let db = bsqlite.Database.open_rw_trusted(path)?
+    defer bsqlite.Database.close(move db)
+    begin_changes(mut db)?
+    let n: u64 = 0
+    let hold: u64 = 0
+    for id in ids {
+        drop_doc(mut db, id)?
+        n += 1
+        let spent = std.perf.now_ns() - t0
+        if n == 1 { hold = hold_after(spent) }
+        if spent > hold { break }
+    }
+    let _ = db.exec("COMMIT")?
+    n
+}
+
+/// Takes all documents out at once, which is much quicker than one at a time.
+pub fn drop_all_docs(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_writer(path)?
+    defer bsqlite.Database.close(move db)
+    begin_changes(mut db)?
+    let _ = db.exec("DROP TABLE words")?
+    let _ = db.exec(WORDS_TABLE)?
+    for t in ["parts", "docs", "changes"] { let _ = db.exec("DELETE FROM $t")? }
+    let _ = db.exec("DELETE FROM facts WHERE name LIKE 'words%'")?
+    let _ = db.exec("COMMIT")?
+}
+
+/// Gives the space of removed documents back to the disk: SQLite keeps it in the file, and with it
+/// what the documents said. Needs up to as much free space as the index has left.
+pub fn shrink_index(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_writer(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("VACUUM")?
+    // The word file has what the documents said too: `keep_words` makes a new one.
+    let _ = db.exec("DELETE FROM facts WHERE name = 'words_main'")?
+}
+
+/// Shrinks an index that is mostly empty, as versions before 0.6 left it after `forget`.
+pub fn trim_index(path: str) needs { std.sys.Clock, std.sys.Fs } {
+    try {
+        let mostly = {
+            let db = open_reader(path)?
+            defer bsqlite.Database.close(move db)
+            let free = int_query(mut db, "PRAGMA freelist_count", [])?
+            free > 5000 && free * 2 > int_query(mut db, "PRAGMA page_count", [])?
+        }
+        if mostly { shrink_index(path)? }
+    } catch { _ => {} }
+}
+
+pub fn drop_doc(mut db: bsqlite.Database, id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let range = [bsqlite.OwnedVal.Int(id << 16), bsqlite.OwnedVal.Int(((id + 1) << 16) - 1)]
+    // One row at a time: for a range, bsqlite reads the whole table, half a second in a large index.
+    let parts = db.query_params("SELECT id FROM parts WHERE id BETWEEN ?1 AND ?2", range)?
+    let _ = db.exec_params("DELETE FROM words WHERE rowid = ?1", [bsqlite.OwnedVal.Int(id << 16)])?
+    for i in 0..parts.len() { let _ = db.exec_params("DELETE FROM words WHERE rowid = ?1", [bsqlite.OwnedVal.Int(cell_int(parts, i, 0))])? }
+    let _ = db.exec_params("DELETE FROM parts WHERE id BETWEEN ?1 AND ?2", range)?
+    let _ = db.exec_params("DELETE FROM docs WHERE id = ?1", [bsqlite.OwnedVal.Int(id)])?
+}
+
+/// `id`: the number the file had before, `0` for a new one.
+priv fn store_doc(mut db: bsqlite.Database, id: i64, j: Job, x: Extracted) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO docs(id, path, kind, size, mtime, state, note, rev) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)", [
+        if id > 0 { bsqlite.OwnedVal.Int(id) } else { bsqlite.OwnedVal.Null },
+        bsqlite.OwnedVal.text(j.path), bsqlite.OwnedVal.text(j.kind.label()), bsqlite.OwnedVal.Int(j.size.to_i64()),
+        bsqlite.OwnedVal.Int(j.mtime), bsqlite.OwnedVal.Int(x.state.code().to_i64()), bsqlite.OwnedVal.text(x.note),
+        bsqlite.OwnedVal.text(revision_of(x.text)),
+    ])?
+    let base = (if id > 0 { id } else { db.last_insert_rowid() }) << 16
+    // Row 0 holds the name, so a file without text can still be found by it.
+    put_words(mut db, base, j.name, "")?
+    let list = split_passages(x.text, j.kind.paged(), is_markdown(j.name) || j.kind is .Xlsx)
+    for i in 0..list.len() {
+        let row = base + 1 + i.to_i64()
+        put_words(mut db, row, "", x.text[list[i].start..list[i].end])?
+        let _ = db.exec_params("INSERT INTO parts(id, page, line, heading) VALUES (?1, ?2, ?3, ?4)", [
+            bsqlite.OwnedVal.Int(row), bsqlite.OwnedVal.Int(list[i].page.to_i64()), bsqlite.OwnedVal.Int(list[i].line.to_i64()), bsqlite.OwnedVal.text(list[i].heading),
+        ])?
+    }
+}
+
+priv fn put_words(mut db: bsqlite.Database, row: i64, name: str, body: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO words(rowid, name, body) VALUES (?1, ?2, ?3)", [bsqlite.OwnedVal.Int(row), bsqlite.OwnedVal.text(name), bsqlite.OwnedVal.text(body)])?
+}
+
+priv fn is_markdown(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    low.ends_with(".md") || low.ends_with(".markdown") || low.ends_with(".mdx")
+}
+
+/// Opens the index for searching, inside one read transaction: the file is locked once and not for
+/// every query.
+pub fn open_reader(path: str) -> bsqlite.Database needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let tries: u64 = 0
+    loop { try { return open_reader_once(path)? } catch { bsqlite.Error.Busy => wait_turn(mut tries, 400, bsqlite.Error.Busy)?, bsqlite.Error.Io => wait_turn(mut tries, 40, bsqlite.Error.Io)?, e => fail e } }
+}
+
+priv fn open_reader_once(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = bsqlite.Database.open(path)?
+    errdefer bsqlite.Database.close(move db)
+    if int_query(mut db, "PRAGMA user_version", [])? != SCHEMA_VERSION {
+        fail std.sys.IoError { path: "the index was made by another version; run: bloodscent update", kind: .Invalid }
+    }
+    let _ = db.exec("BEGIN")?
+    db
+}

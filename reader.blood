@@ -1,0 +1,143 @@
+/// Reads files in separate worker processes. A document that crashes or hangs its reader costs
+/// that one file: the index and every other file are untouched.
+namespace bloodscent
+
+/// The hidden command a worker runs.
+pub const WORKER_VERB: str = "__read"
+
+priv const FRAME_MARK: u8 = 0xD5
+priv const MAX_BATCH_FILES: u64 = 24
+priv const MAX_BATCH_BYTES: u64 = 33_554_432
+/// Windows allows 32,767 characters on a command line.
+priv const MAX_BATCH_PATHS: u64 = 24_000
+priv const WORKERS: u64 = 4
+priv const BATCH_SECONDS: u64 = 60
+
+/// One file to read.
+pub struct Job {
+    pub path: str
+    pub name: str
+    pub kind: Kind
+    pub size: u64
+    pub mtime: i64
+}
+
+/// Reads one file in this process.
+pub fn read_file(path: str, kind: Kind) -> Extracted needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { e => return Extracted.failed(.Unreadable, "$e") }
+    if st.len > MAX_FILE { return Extracted.failed(.TooLarge, "") }
+    let data = std.sys.Fs.read(path) catch { e => return Extracted.failed(.Unreadable, "$e") }
+    extract(kind, data.view_of())
+}
+
+/// The worker: reads each path and writes one frame per file, so a crash loses only the current file.
+pub fn run_worker(paths: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for p in paths {
+        let x = read_file(p, kind_of(p) ?? .Text)
+        let frame = std.bytes.Bytes.with_capacity(x.text.len() + x.note.len() + 16)
+        push_frame(mut frame, x)
+        std.sys.Stdio.write_out(frame.view_of())?
+    }
+}
+
+priv fn push_frame(mut out: std.bytes.Bytes, x: Extracted) {
+    out.push_byte(FRAME_MARK)
+    out.push_byte(x.state.code())
+    out.push_u32_le(x.note.len().to_u32())
+    out.push_u32_le(x.text.len().to_u32())
+    out.push_str(x.note)
+    out.push_str(x.text)
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+}
+
+/// The complete frames in a worker's output, at most `max`; a frame cut short by a crash is dropped.
+priv fn parse_frames(b: [u8], max: u64) -> Vec<Extracted> {
+    let out: Vec<Extracted> = []
+    let i: u64 = 0
+    while out.len() < max && i + 10 <= b.len() && b[i] == FRAME_MARK {
+        let note = u32_at(b, i + 2)
+        let text = u32_at(b, i + 6)
+        let at = i + 10
+        if note + text > b.len() - at { break }
+        out.push(Extracted {
+            state: State.from_code(b[i + 1]),
+            note: std.text.from_utf8_lossy(b[at..at + note]),
+            text: std.text.from_utf8_lossy(b[at + note..at + note + text]),
+        })
+        i = at + note + text
+    }
+    out
+}
+
+/// Splits `todo` (indexes into `jobs`) into batches one worker can take.
+priv fn plan_batches(jobs: [Job], todo: [u64], alone: Set<u64>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let batch: Vec<u64> = []
+    let bytes: u64 = 0
+    let chars: u64 = 0
+    for k in todo {
+        let solo = alone.contains(k)
+        let size = jobs[k].size
+        let len = jobs[k].path.len()
+        if batch.len() > 0 && (solo || batch.len() >= MAX_BATCH_FILES || bytes + size > MAX_BATCH_BYTES || chars + len > MAX_BATCH_PATHS) {
+            out.push(std.mem.take(mut batch))
+            bytes = 0
+            chars = 0
+        }
+        batch.push(k)
+        bytes += size
+        chars += len + 3
+        if solo { out.push(std.mem.take(mut batch)); bytes = 0; chars = 0 }
+    }
+    if batch.len() > 0 { out.push(batch) }
+    out
+}
+
+/// Reads every job, calling `on_wave` with `(job index, result)` pairs as groups finish, until it
+/// returns `false`.
+pub fn read_all<E>(exe: str, jobs: [Job], on_wave: (Vec<(u64, Extracted)>) -> bool fails E) needs { std.sys.Process } fails { std.sys.IoError, E } {
+    let todo: Vec<u64> = []
+    for k in 0..jobs.len() { todo.push(k) }
+    // Files whose batch was cut short without naming a culprit are retried one at a time.
+    let alone: Set<u64> = Set.new()
+    while todo.len() > 0 {
+        let batches = plan_batches(jobs, todo.view_of(), alone)
+        todo.clear()
+        let first: u64 = 0
+        while first < batches.len() {
+            let last = std.num.min<u64>(first + WORKERS, batches.len())
+            let window: Vec<std.sys.Command> = []
+            for b in first..last {
+                let cmd = std.sys.command(exe)
+                std.sys.arg(mut cmd, WORKER_VERB)
+                for k in batches[b] { std.sys.arg(mut cmd, jobs[k].path) }
+                cmd.timeout_ns = BATCH_SECONDS * 1_000_000_000
+                window.push(cmd)
+            }
+            let outs = std.sys.run_capture_batch(window, WORKERS)?
+            let done: Vec<(u64, Extracted)> = []
+            for w in 0..outs.len() {
+                if outs[w].spawn is .Some(e) { fail e.clone() }
+                let batch = batches[first + w].clone()
+                let frames = parse_frames(outs[w].stdout.view_of(), batch.len())
+                let got = frames.len()
+                let pos: u64 = 0
+                for x in move frames { done.push((batch[pos], x)); pos += 1 }
+                if got == batch.len() { continue }
+                // The worker writes in order, so the first missing file is the one that stopped it.
+                if outs[w].timed_out && got == 0 && batch.len() > 1 {
+                    for k in batch { alone.insert(k); todo.push(k) }
+                    continue
+                }
+                let state: State = if outs[w].timed_out { .TimedOut } else { .Crashed }
+                done.push((batch[got], Extracted.failed(state, "")))
+                for n in got + 1..batch.len() { todo.push(batch[n]) }
+            }
+            if !on_wave(done)? { return }
+            first = last
+        }
+    }
+}

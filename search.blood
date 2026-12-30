@@ -1,0 +1,389 @@
+/// Finding and ranking files, and the excerpt shown for each passage.
+namespace bloodscent
+
+/// One passage that matched.
+pub struct Match {
+    pub passage: u64
+    pub page: u64
+    /// Line of the document where the excerpt's first match is.
+    pub line: u64
+    pub heading: str
+    pub excerpt: str
+    /// The whole passage.
+    pub text: str
+}
+
+pub struct Hit {
+    pub doc: i64
+    pub path: str
+    pub name: str
+    pub kind: str
+    pub mtime: i64
+    pub revision: str
+    /// Whether the file has every word asked for.
+    pub complete: bool
+    /// How many of its passages have at least one of the words.
+    pub count: u64
+    /// The best passages, best first.
+    pub matches: Vec<Match>
+}
+
+pub struct Found {
+    pub hits: Vec<Hit>
+    /// All matching files, also those over the limit.
+    pub files: u64
+    /// `false` when no file had every word and these are the closest.
+    pub complete: bool
+}
+
+/// Marks around matched words in an excerpt. Neither can appear in indexed text shown to you.
+pub const MARK_ON: str = "\x01"
+pub const MARK_OFF: str = "\x02"
+
+@derive(Copy)
+priv struct Word { priv start: u64, priv end: u64 }
+
+/// The runs of letters and digits in `s`.
+priv fn words_of(s: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let start: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let len: u64 = 1
+        let inside = if b < 128 { is_letter(b) || (b >= '0' && b <= '9') } else {
+            let d = std.text.decode_char(s, i)
+            len = d.len
+            std.text.is_alphanumeric(d.c)
+        }
+        if inside { if start is .None { start = .Some(i) } }
+        else if start is .Some(from) { out.push(Word { start: from, end: i }); start = .None }
+        i += len
+    }
+    if start is .Some(from) { out.push(Word { start: from, end: s.len() }) }
+    out
+}
+
+priv const ENDINGS: str = " s es ed d ing e er ers ly ion ions ies y ment ments al able "
+
+/// Whether two lower-case words share a stem closely enough to highlight one for the other.
+priv fn same_stem(a: str, b: str) -> bool {
+    if a == b { return true }
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a.byte(n) == b.byte(n) { n += 1 }
+    if n < 3 || !a.is_char_boundary(n) || !b.is_char_boundary(n) { return false }
+    let ra = a[n..a.len()]
+    let rb = b[n..b.len()]
+    (ra.is_empty() || ENDINGS.contains(" $ra ")) && (rb.is_empty() || ENDINGS.contains(" $rb "))
+}
+
+/// The words of one term; all must follow each other for a match.
+priv struct Needle { priv words: Vec<str>, priv prefix: bool }
+
+priv fn needles_of(terms: [Term]) -> Vec<Needle> {
+    let out: Vec<Needle> = []
+    for t in terms {
+        let stem = if t.exact || t.prefix { Option<str>.None } else { russian_stem(t.text) }
+        if stem is .Some(s) { out.push(Needle { words: [s], prefix: true }); continue }
+        let list: Vec<str> = []
+        for w in words_of(t.text) { list.push(std.text.lower(t.text[w.start..w.end])) }
+        out.push(Needle { words: list, prefix: t.prefix })
+    }
+    out
+}
+
+priv const EXCERPT_BYTES: u64 = 260
+
+/// Where the needles are in `text`, and which one each place matches.
+priv fn marks_in(text: str, needles: [Needle]) -> Vec<(Word, u64)> {
+    let words = words_of(text)
+    let low: Vec<str> = []
+    for w in words { low.push(std.text.lower(text[w.start..w.end])) }
+    let hits: Vec<(Word, u64)> = []
+    for i in 0..words.len() {
+        for k in 0..needles.len() {
+            let n = needles[k].words.len()
+            if n == 0 || i + n > words.len() { continue }
+            let same = true
+            for j in 0..n {
+                let last = j + 1 == n
+                if !(same_stem(low[i + j], needles[k].words[j]) || (last && needles[k].prefix && low[i + j].replace("ё", "е").starts_with(needles[k].words[j]))) { same = false; break }
+            }
+            if same { hits.push((Word { start: words[i].start, end: words[i + n - 1].end }, k)); break }
+        }
+    }
+    hits
+}
+
+/// All of `text` as paragraphs of one line each, its matches marked.
+pub fn marked_paragraphs(text: str, terms: [Term]) -> Vec<str> {
+    let hits = marks_in(text, needles_of(terms).view_of())
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        // A blank line, or the end, closes a paragraph.
+        let to = from
+        while to < text.len() && !(text.byte(to) == '\n' && (to + 1 == text.len() || text.byte(to + 1) == '\n' || text.byte(to + 1) == '\r')) { to += 1 }
+        let marks: Vec<Word> = []
+        for h in hits { if h.0.start >= from && h.0.end <= to { marks.push(h.0) } }
+        let line = tidy(text[from..to], from, marks.view_of())
+        if !line.is_empty() { out.push(line) }
+        from = to + 1
+    }
+    out
+}
+
+/// The stretch of `text` with the most different query words, its matches marked, and where its
+/// first match is.
+pub fn excerpt_of(text: str, terms: [Term]) -> (str, u64) {
+    let hits = marks_in(text, needles_of(terms).view_of())
+    if hits.len() == 0 { return (tidy(clip(text, EXCERPT_BYTES), 0, []), 0) }
+    let best: u64 = 0
+    let best_score: u64 = 0
+    for i in 0..hits.len() {
+        let seen: Set<u64> = Set.new()
+        let j = i
+        while j < hits.len() && hits[j].0.end - hits[i].0.start <= EXCERPT_BYTES * 3 / 4 { let _ = seen.insert(hits[j].1); j += 1 }
+        // Different words matter most; more matches break ties.
+        let score = seen.len() * 100 + std.num.min<u64>(j - i, 99)
+        if score > best_score { best = i; best_score = score }
+    }
+    let from = hits[best].0.start
+    let start = text.floor_char_boundary(if from > 60 { from - 60 } else { 0 })
+    // Begin at a word.
+    if start > 0 {
+        let k = start
+        while k < from && text.byte(k) > ' ' { k += 1 }
+        if k < from { start = k + 1 }
+    }
+    let end = text.floor_char_boundary(std.num.min<u64>(start + EXCERPT_BYTES, text.len()))
+    // End at a word too, unless the text has no spaces.
+    if end < text.len() {
+        let cut = end
+        while cut > hits[best].0.end && text.byte(cut) > ' ' { cut -= 1 }
+        if cut > hits[best].0.end { end = cut }
+    }
+    let marks: Vec<Word> = []
+    for h in hits { if h.0.start >= start && h.0.end <= end && (marks.len() == 0 || h.0.start >= marks[marks.len() - 1].end) { marks.push(h.0) } }
+    (tidy(text[start..end], start, marks.view_of()), from)
+}
+
+/// One line of plain text: white space collapsed, control characters removed (a document must not
+/// be able to send commands to your terminal), matches marked.
+pub fn tidy(s: str, base: u64, marks: [Word]) -> str {
+    let out = ""
+    let m: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if m < marks.len() && base + i == marks[m].start { out.push(MARK_ON) }
+        let d = std.text.decode_char(s, i)
+        let c: u32 = d.c
+        if c <= 32 || c == 127 || (c >= 128 && c <= 160) || c == 0x2028 || c == 0x2029 || (c >= 0x202A && c <= 0x202E) || (c >= 0x2066 && c <= 0x2069) {
+            if !out.is_empty() && !out.ends_with(" ") { out.push(" ") }
+        } else { std.text.push_char(mut out, d.c) }
+        i += d.len
+        if m < marks.len() && base + i == marks[m].end { out.push(MARK_OFF); m += 1 }
+    }
+    out.trim().clone()
+}
+
+@derive(Copy)
+priv struct Spot { priv row: i64, priv score: f64 }
+
+/// A file under consideration.
+priv struct Candidate {
+    priv doc: i64
+    /// Which terms it has, one bit each.
+    priv mask: u64
+    /// The best passage's score for each term, added up.
+    priv score: f64
+    priv spots: Vec<Spot>
+    /// How many passages match, when `spots` has only the best; else 0.
+    priv count: u64
+}
+
+priv fn doc_of(row: i64) -> i64 { row >> 16 }
+
+/// Whether `path` is in one of `roots`; always when there are none.
+pub fn within(path: str, roots: [str]) -> bool {
+    if roots.len == 0 { return true }
+    for r in roots { if is_under(path, r) { return true } }
+    false
+}
+
+/// Whether the filters leave a file; `low` is its path in lower case.
+pub fn passes(q: Query, path: str, low: str, kind: str, time: i64) -> bool {
+    if q.after is .Some(t) { if time < t { return false } }
+    if q.before is .Some(t) { if time >= t { return false } }
+    if q.roots.len() > 0 && !within(path, q.roots.view_of()) { return false }
+    for part in q.inside { if !low.contains(part) { return false } }
+    if q.kinds.len() == 0 { return true }
+    for k in q.kinds { if kind == k || low.ends_with(".$k") { return true } }
+    false
+}
+
+/// The files the filters allow; `.None` when there are no filters.
+priv fn allowed(mut db: bsqlite.Database, q: Query) -> Option<Map<i64, i64>> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !q.filtered() && q.without.len() == 0 { return .None }
+    let out: Map<i64, i64> = Map.new()
+    let rows = db.query("SELECT id, path, kind, mtime FROM docs")?
+    for i in 0..rows.len() {
+        let path = cell_str(rows, i, 1)
+        if passes(q, path, std.text.lower(path), cell_str(rows, i, 2), cell_int(rows, i, 3)) { out.insert(cell_int(rows, i, 0), cell_int(rows, i, 3)) }
+    }
+    for t in q.without {
+        let gone = db.query_params("SELECT rowid FROM words WHERE words MATCH ?1", [bsqlite.OwnedVal.text(match_expression(t))])?
+        for i in 0..gone.len() { let _ = out.remove(doc_of(cell_int(gone, i, 0))) }
+    }
+    .Some(out)
+}
+
+/// The `limit` best files, each with up to `per_file` of its best passages.
+pub fn search(mut db: bsqlite.Database, q: Query, limit: u64, per_file: u64) -> Found needs { std.sys.Fs } fails { bsqlite.Error } {
+    find_in(mut db, q, 0, limit, per_file)?
+}
+
+/// The same with the word index, when it can answer.
+pub fn search_words(mut db: bsqlite.Database, mut w: Words, q: Query, limit: u64, per_file: u64) -> Found needs { std.sys.Fs } fails { bsqlite.Error } {
+    let terms = telling(q.terms)
+    if w.ready && terms.len() > 0 && terms.len() <= 60 {
+        let ok = allowed(mut db, q)?
+        let flags = if ok is .Some(files) { w.flags(files) } else { [] }
+        if w.find(terms.view_of(), flags.view_of(), limit, per_file > 1) is .Some(x) {
+            let found = Found { hits: [], files: x.1, complete: x.2 }
+            for c in x.0 { if load_hit(mut db, c, terms.view_of(), (1u64 << terms.len()) - 1, per_file)? is .Some(h) { found.hits.push(h) } }
+            return found
+        }
+    }
+    search(mut db, q, limit, per_file)?
+}
+
+/// One file with its `per_file` best passages.
+pub fn search_file(mut db: bsqlite.Database, mut w: Words, q: Query, doc: i64, per_file: u64) -> Option<Hit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let terms = telling(q.terms)
+    let known = false
+    if w.ready && terms.len() > 0 && terms.len() <= 60 {
+        let only: Map<i64, i64> = Map.new()
+        only.insert(doc, 0)
+        if w.find(terms.view_of(), w.flags(only).view_of(), 1, true) is .Some(x) {
+            known = true
+            for c in x.0 { return load_hit(mut db, c, terms.view_of(), (1u64 << terms.len()) - 1, per_file)? }
+        }
+    }
+    if !known {
+        let found = find_in(mut db, Query { terms: q.terms.clone(), without: [], kinds: [], inside: [], after: .None, before: .None, problem: "" }, doc, 1, per_file)?
+        if found.hits.len() > 0 { return .Some(found.hits[0].clone()) }
+    }
+    load_hit(mut db, Candidate { doc, mask: 0, score: 0.0, spots: [], count: 0 }, [], 0, per_file)?
+}
+
+/// `only`: look in this file, or in all when it's 0.
+priv fn find_in(mut db: bsqlite.Database, q: Query, only: i64, limit: u64, per_file: u64) -> Found needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ok = allowed(mut db, q)?
+    let terms = telling(q.terms)
+    if terms.len() > 60 { terms.truncate(60) }
+    let list: Vec<Candidate> = []
+    if terms.len() == 0 {
+        // Only filters: the newest files first.
+        if ok is .Some(files) { for id in files.keys_view() { list.push(Candidate { doc: id, mask: 0, score: (files.get_cloned(id) ?? 0).to_f64(), spots: [], count: 0 }) } }
+    }
+    let where_doc: Map<i64, u64> = Map.new()
+    let rarity: Vec<f64> = []
+    let total = int_query(mut db, "SELECT count(*) FROM docs", [])?.to_f64()
+    for k in 0..terms.len() {
+        let rows = db.query_params("SELECT rowid, bm25(words, 8.0, 1.0) FROM words WHERE words MATCH ?1 AND rowid BETWEEN ?2 AND ?3 ORDER BY rowid", [
+            bsqlite.OwnedVal.text(match_expression(terms[k])), bsqlite.OwnedVal.Int(only << 16), bsqlite.OwnedVal.Int(if only == 0 { std.i64.MAX } else { ((only + 1) << 16) - 1 }),
+        ])?
+        let bit = 1u64 << k
+        let files: u64 = 0
+        let i: u64 = 0
+        while i < rows.len() {
+            let doc = doc_of(cell_int(rows, i, 0))
+            let first = i
+            while i < rows.len() && doc_of(cell_int(rows, i, 0)) == doc { i += 1 }
+            if ok is .Some(set) { if !set.contains(doc) { continue } }
+            files += 1
+            let at = match where_doc.get_cloned(doc) {
+                .Some(n) => n,
+                .None => { where_doc.insert(doc, list.len()); list.push(Candidate { doc, mask: 0, score: 0.0, spots: [], count: 0 }); list.len() - 1 },
+            }
+            let best: f64 = 0.0
+            let near: u64 = 0
+            for r in first..i {
+                let row = cell_int(rows, r, 0)
+                let s = 0.0 - cell_real(rows, r, 1)
+                if s > best { best = s }
+                // Both lists are in order, so passages with several of the words meet here.
+                while near < list[at].spots.len() && list[at].spots[near].row < row { near += 1 }
+                if near < list[at].spots.len() && list[at].spots[near].row == row { list[at].spots[near].score += s + 1.0 }
+                else { list[at].spots.insert(near, Spot { row, score: s }) catch { std.NotFound { .. } => {} } }
+            }
+            list[at].mask = list[at].mask | bit
+            list[at].score += best
+        }
+        rarity.push(std.f64.ln(1.0 + total / (files.to_f64() + 0.5)))
+    }
+    let all = (1u64 << terms.len()) - 1
+    let complete = terms.len() == 0
+    for c in list { if c.mask == all { complete = true; break } }
+    let weight: f64 = 0.0
+    for r in rarity { weight += r }
+    let order: Vec<(f64, u64)> = []
+    for i in 0..list.len() {
+        let has: f64 = 0.0
+        for k in 0..terms.len() { if list[i].mask & (1u64 << k) != 0 { has += rarity[k] } }
+        if complete { if list[i].mask != all { continue } }
+        // Without a full match, a file must have the words that say the most.
+        else if has < weight * 0.4 { continue }
+        let near: f64 = 0.0
+        for s in list[i].spots { if s.score > near { near = s.score } }
+        order.push((if complete { list[i].score + near } else { has / weight * 100.0 + list[i].score + near }, i))
+    }
+    order.sort_by({ a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { a.1.cmp(b.1) } })
+    let found = Found { hits: [], files: order.len(), complete }
+    for n in 0..std.num.min<u64>(limit, order.len()) {
+        if load_hit(mut db, list[order[n].1], terms.view_of(), all, per_file)? is .Some(h) { found.hits.push(h) }
+    }
+    found
+}
+
+priv fn load_hit(mut db: bsqlite.Database, c: Candidate, terms: [Term], all: u64, per_file: u64) -> Option<Hit> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let doc = db.query_params("SELECT path, kind, mtime, rev FROM docs WHERE id = ?1", [bsqlite.OwnedVal.Int(c.doc)])?
+    if doc.len() == 0 { return .None }
+    let path = cell_str(doc, 0, 0)
+    let hit = Hit { doc: c.doc, name: name_of(path), path, kind: cell_str(doc, 0, 1), mtime: cell_int(doc, 0, 2), revision: cell_str(doc, 0, 3), complete: c.mask == all, count: 0, matches: [] }
+    // Passage 0 is the file's name; when only that matched, show how the file begins.
+    let body: Vec<Spot> = []
+    for s in c.spots { if s.row & 65_535 != 0 { body.push(s) } }
+    hit.count = std.num.max<u64>(body.len(), c.count)
+    if body.len() == 0 { body.push(Spot { row: (c.doc << 16) + 1, score: 0.0 }) }
+    body.sort_by({ a, b => if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.row.cmp(b.row) } })
+    for i in 0..std.num.min<u64>(per_file, body.len()) {
+        let id = [bsqlite.OwnedVal.Int(body[i].row)]
+        let part = db.query_params("SELECT page, line, heading FROM parts WHERE id = ?1", id)?
+        let words = db.query_params("SELECT body FROM words WHERE rowid = ?1", id)?
+        if part.len() == 0 || words.len() == 0 { continue }
+        let text = cell_str(words, 0, 0)
+        let (excerpt, at) = excerpt_of(text, terms)
+        let line = cell_int(part, 0, 1).to_u64()
+        let lead: u64 = 0
+        while lead < text.len() && text.byte(lead) <= ' ' { lead += 1 }
+        for b in lead..std.num.max<u64>(at, lead) { if text.byte(b) == '\n' { line += 1 } }
+        hit.matches.push(Match { passage: (body[i].row & 65_535).to_u64(), page: cell_int(part, 0, 0).to_u64(), line, heading: cell_str(part, 0, 2), excerpt, text })
+    }
+    .Some(hit)
+}
+
+pub fn name_of(path: str) -> str {
+    let at: u64 = 0
+    for i in 0..path.len() { if is_separator(path.byte(i), on_windows()) { at = i + 1 } }
+    path[at..path.len()].clone()
+}
+
+/// Roughly how many tokens a language model makes of `s`.
+pub fn tokens_of(s: str) -> u64 {
+    let ascii: u64 = 0
+    let other: u64 = 0
+    for i in 0..s.len() { let b = s.byte(i); if b < 128 { ascii += 1 } else if b >= 192 { other += 1 } }
+    ascii / 4 + other / 2 + 1
+}

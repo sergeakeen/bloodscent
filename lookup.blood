@@ -1,0 +1,551 @@
+/// Finds and ranks files with the word index (`words.blood`). Gives the same files in the same order
+/// as the full-text table, whose way of scoring it follows.
+///
+/// The index is up to two files: a large one, and a small one with what has changed since. The table
+/// `changes` says which documents those are; triggers fill it, so no program can forget to. When the
+/// files don't match the table, `ready` is false and the caller uses the full-text table.
+namespace bloodscent
+
+@derive(Copy)
+priv struct Side {
+    priv docs: u64, priv passages: u64, priv words: u64, priv starts: u64, priv tokens: u64
+    /// Where the parts of the file begin, in the order of `WordsMaker.finish`.
+    priv at: [u64; 16]
+}
+
+priv const P_LISTS: u64 = 0
+priv const P_IDS: u64 = 1
+priv const P_FIRST: u64 = 2
+priv const P_SIZE: u64 = 3
+priv const P_TOFF: u64 = 4
+priv const P_TPOST: u64 = 5
+priv const P_COUNT: u64 = 6
+priv const P_TTOP: u64 = 7
+priv const P_POFF: u64 = 8
+priv const P_PPOST: u64 = 9
+priv const P_PCOUNT: u64 = 10
+priv const P_PTOP: u64 = 11
+priv const P_TOPS: u64 = 12
+priv const P_TBLOB: u64 = 13
+priv const P_PBLOB: u64 = 14
+
+/// What one word found. For each document: the highest its weight can be, and where its passages
+/// are, either in `ps` and `fs` or still in the file.
+priv struct Finds { priv docs: Vec<u32>, priv high: Vec<f64>, priv from: Vec<u32>, priv to: Vec<u32>, priv filed: Vec<bool>, priv ps: Vec<u32>, priv fs: Vec<u32>, priv rarity: f64 }
+
+pub linear struct Words {
+    pub ready: bool
+    /// Which files these are and the last change they know.
+    pub stamp: (i64, i64, i64)
+    priv main: std.ReadMap, priv extra: std.ReadMap
+    priv a: Side, priv b: Side
+    // Documents of both files; `gone` marks those in the large one that have changed since.
+    priv ids: Vec<u32>, priv first: Vec<u32>, priv gone: Vec<bool>
+    priv changed: bool
+    priv passages: u64, priv avg: f64
+    /// `drag_of` for the usual lengths.
+    priv drags: Vec<f64>
+    // Kept between searches, so that they needn't be allocated again.
+    priv finds: Vec<Finds>, priv sums: Sums
+}
+
+priv fn no_side() -> Side { Side { docs: 0, passages: 0, words: 0, starts: 0, tokens: 0, at: [0; 16] } }
+
+pub fn no_words() -> Words {
+    Words { ready: false, stamp: (0, 0, 0), main: std.ReadMap.empty(), extra: std.ReadMap.empty(), a: no_side(), b: no_side(), ids: [], first: [], gone: [], changed: false, passages: 0, avg: 1.0, drags: [], finds: [], sums: Sums { acc: [], bits: [] } }
+}
+
+pub fn Words.close(move w: Words) {
+    let Words { main, extra, .. } = move w
+    std.ReadMap.close(move main) catch { _ => {} }
+    std.ReadMap.close(move extra) catch { _ => {} }
+}
+
+@inline
+priv fn num_at(d: [u8], at: u64) -> u32 { d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16) | (d[at + 3].to_u32() << 24) }
+
+/// The parts of a word file; `.None` when it isn't a whole one.
+priv fn side_of(d: [u8]) -> Option<Side> {
+    if d.len < HEAD * 4 || num_at(d, 0) != WORDS_MAGIC { return .None }
+    let s = no_side()
+    s.docs = num_at(d, 4).to_u64()
+    s.passages = num_at(d, 8).to_u64()
+    s.words = num_at(d, 12).to_u64()
+    s.starts = num_at(d, 16).to_u64()
+    s.tokens = num_at(d, 20).to_u64() | (num_at(d, 24).to_u64() << 32)
+    for i in 0..16u64 { s.at[i] = num_at(d, 32 + i * 4).to_u64(); if i > 0 && s.at[i] < s.at[i - 1] { return .None } }
+    if s.at[0] != HEAD * 4 || s.at[15] != d.len || s.at[P_FIRST] - s.at[P_IDS] != s.docs * 4 || s.at[P_TOFF] - s.at[P_SIZE] != s.passages * 4 || s.at[P_COUNT] - s.at[P_TPOST] != (s.words + 1) * 4 { return .None };
+    .Some(s)
+}
+
+pub fn words_file(path: str, id: i64) -> str { "$path.words-$id" }
+
+/// Opens the word index that belongs to what `db` sees now.
+pub fn open_words(path: str, mut db: bsqlite.Database) -> Words needs { std.sys.Fs } {
+    try { open_words_or_fail(path, mut db)? } catch { _ => no_words() }
+}
+
+/// Which files belong to what `db` sees now; zeros when none do.
+priv fn stamp_of(mut db: bsqlite.Database) -> (i64, i64, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let facts = db.query("SELECT name, value FROM facts WHERE name IN ('words_main', 'words_extra', 'words_seq')")?
+    let stamp: (i64, i64, i64) = (0, 0, 0)
+    for i in 0..facts.len() {
+        let v = cell_int(facts, i, 1)
+        match cell_str(facts, i, 0) { "words_main" => { stamp.0 = v }, "words_extra" => { stamp.1 = v }, _ => { stamp.2 = v } }
+    }
+    // There may be a change that the files don't know yet.
+    if stamp.0 == 0 || int_query(mut db, "SELECT coalesce(max(seq), 0) FROM changes", [])? != stamp.2 { return (0, 0, 0) }
+    stamp
+}
+
+/// Opens the word index again when it is no longer the one that belongs to what `db` sees.
+pub fn follow_words(mut w: Words, path: str, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let none: (i64, i64, i64) = (0, 0, 0)
+    let now = stamp_of(mut db) catch { _ => none }
+    if now == w.stamp { return }
+    let old = std.mem.replace(mut w, open_words(path, mut db))
+    Words.close(move old)
+}
+
+priv fn open_words_or_fail(path: str, mut db: bsqlite.Database) -> Words needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let stamp = stamp_of(mut db)?
+    if stamp.0 == 0 { return no_words() }
+    let changes = db.query("SELECT DISTINCT doc FROM changes")?
+    let ids: Vec<u32> = []
+    for i in 0..changes.len() { ids.push(cell_int(changes, i, 0).to_u32()) }
+    let main = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(words_file(path, stamp.0)))?
+    if stamp.1 == 0 { return make_words(move main, std.ReadMap.empty(), ids, stamp) }
+    let extra = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(words_file(path, stamp.1))) catch { e => { std.ReadMap.close(move main) catch { _ => {} }; fail e } }
+    make_words(move main, move extra, ids, stamp)
+}
+
+/// `changes`: documents that the first file has as they were before.
+priv fn make_words(move main: std.ReadMap, move extra: std.ReadMap, changes: Vec<u32>, stamp: (i64, i64, i64)) -> Words {
+    let found = side_of(main.view_of())
+    let second = if extra.len() == 0 { Option<Side>.Some(no_side()) } else { side_of(extra.view_of()) }
+    let a = found ?? no_side()
+    let b = second ?? no_side()
+    let ids: Vec<u32> = []
+    let first: Vec<u32> = []
+    let gone = Vec.filled<bool>(a.docs + b.docs, false)
+    let tokens = a.tokens + b.tokens
+    let passages = a.passages + b.passages
+    {
+        let d = main.view_of()
+        for i in 0..a.docs { ids.push(num_at(d, a.at[P_IDS] + i * 4)); first.push(num_at(d, a.at[P_FIRST] + i * 4)) }
+        for id in changes {
+            let k = place_of(ids.view_of(), id)
+            if k >= a.docs || ids[k] != id || gone[k] { continue }
+            gone[k] = true
+            let end = if k + 1 < a.docs { first[k + 1].to_u64() } else { a.passages }
+            for p in first[k].to_u64()..end { tokens -= num_at(d, a.at[P_SIZE] + p * 4).to_u64(); passages -= 1 }
+        }
+        let e = extra.view_of()
+        for i in 0..b.docs { ids.push(num_at(e, b.at[P_IDS] + i * 4)); first.push(a.passages.to_u32() + num_at(e, b.at[P_FIRST] + i * 4)) }
+    }
+    first.push((a.passages + b.passages).to_u32())
+    let ready = found is .Some(_) && second is .Some(_)
+    let avg = tokens.to_f64() / std.num.max<u64>(passages, 1).to_f64()
+    let drags: Vec<f64> = []
+    for n in 0..1024u32 { drags.push(drag_of(n, avg)) }
+    Words { ready, stamp, main, extra, a, b, ids, first, gone, changed: changes.len() > 0 || b.docs > 0, passages, avg, drags, finds: [], sums: Sums { acc: [], bits: [] } }
+}
+
+/// The first place in the ordered `xs` that isn't below `x`.
+priv fn place_of(xs: [u32], x: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = xs.len
+    while lo < hi { let mid = (lo + hi) / 2; if xs[mid] < x { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+@inline
+priv fn name_in(d: [u8], off: u64, blob: u64, i: u64) -> [u8] from { d } { d[blob + num_at(d, off + i * 4).to_u64()..blob + num_at(d, off + i * 4 + 4).to_u64()] }
+
+/// The first word not before `key`; with `past`, the first after all that begin with it.
+priv fn seek_word(d: [u8], s: Side, key: [u8], past: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = s.words
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let t = name_in(d, s.at[P_TOFF], s.at[P_TBLOB], mid)
+        let cut = if past && t.len > key.len { t[0..key.len] } else { t }
+        let c = std.bytes.cmp(cut, key)
+        if c is .Less || (past && c is .Equal) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The entry of a common beginning, if it has one.
+priv fn start_entry(d: [u8], s: Side, key: [u8]) -> Option<u64> {
+    // They are in groups by length in characters, in order within each.
+    let chars: u64 = 0
+    for b in key { if b < 128 || b >= 192 { chars += 1 } }
+    let lo: u64 = 0
+    let hi = s.starts
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let t = name_in(d, s.at[P_POFF], s.at[P_PBLOB], mid)
+        let n: u64 = 0
+        for b in t { if b < 128 || b >= 192 { n += 1 } }
+        if n < chars || (n == chars && std.bytes.cmp(t, key) is .Less) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < s.starts && std.bytes.cmp(name_in(d, s.at[P_POFF], s.at[P_PBLOB], lo), key) is .Equal { .Some(lo) } else { .None }
+}
+
+/// The one word a term stands for, as it is in the index, and whether longer words count too.
+/// `.None` for terms of several words: only the full-text table knows which words are neighbours.
+priv fn single_word(t: Term) -> Option<(Vec<u8>, bool)> {
+    let text = t.text.clone()
+    let prefix = t.prefix
+    if !t.exact && !t.prefix { if russian_stem(t.text) is .Some(stem) { text = stem; prefix = true } }
+    let data: [u8] = text
+    let i: u64 = 0
+    let word: Vec<u8> = []
+    if !next_word(data, mut i, mut word) { return .None }
+    let more: Vec<u8> = []
+    if next_word(data, mut i, mut more) { return .None }
+    stem_of(mut word);
+    .Some((word, prefix))
+}
+
+/// Puts the documents that have the word into `f`. `ok`: which may be found, empty for all.
+priv fn Words.gather(mut w: Words, mut f: Finds, word: Vec<u8>, prefix: bool, ok: [bool]) {
+    f.docs.clear(); f.high.clear(); f.from.clear(); f.to.clear(); f.filed.clear(); f.ps.clear(); f.fs.clear()
+    let hits: u64 = 0
+    let sums = std.mem.replace(mut w.sums, Sums { acc: [], bits: [] })
+    for second in [false, true] {
+        let s = if second { w.b } else { w.a }
+        if s.words == 0 { continue }
+        let d = if second { w.extra.view_of() } else { w.main.view_of() }
+        let from = seek_word(d, s, word, false)
+        let to = if prefix { seek_word(d, s, word, true) } else if from < s.words && std.bytes.cmp(name_in(d, s.at[P_TOFF], s.at[P_TBLOB], from), word) is .Equal { from + 1 } else { from }
+        if from == to { continue }
+        let post = s.at[P_TPOST] + from * 4
+        let count = s.at[P_COUNT] + from * 4
+        let common = num_at(d, s.at[P_TTOP] + from * 4) != NONE
+        if to - from > 1 {
+            if start_entry(d, s, word) is .Some(e) { post = s.at[P_PPOST] + e * 4; count = s.at[P_PCOUNT] + e * 4; common = true }
+            else {
+                if sums.acc.len() == 0 { sums = new_sums(w.a.passages + w.b.passages) }
+                for i in from..to {
+                    let l = d[s.at[P_LISTS] + num_at(d, s.at[P_TPOST] + i * 4).to_u64()..s.at[P_LISTS] + num_at(d, s.at[P_TPOST] + i * 4 + 4).to_u64()]
+                    if num_at(d, s.at[P_TTOP] + i * 4) == NONE { Sums.add_list(mut sums, l, if second { w.a.passages } else { 0 }) } else { Sums.add_common(mut sums, l, w.first.view_of()) }
+                }
+                let begin = f.ps.len()
+                Sums.take(mut sums, mut f.ps, mut f.fs)
+                hits += w.settle(mut f, begin, ok)
+                continue
+            }
+        }
+        let start = s.at[P_LISTS] + num_at(d, post).to_u64()
+        let list = d[start..s.at[P_LISTS] + num_at(d, post + 4).to_u64()]
+        let at: u64 = 0
+        if !common {
+            let begin = f.ps.len()
+            let p = if second { w.a.passages.to_u32() } else { 0 }
+            while at < list.len {
+                let v = read_num(list, mut at)
+                p += v >> 1
+                f.ps.push(p)
+                f.fs.push(if v & 1 == 0 { 1 } else { read_num(list, mut at) })
+            }
+            hits += w.settle(mut f, begin, ok)
+            continue
+        }
+        hits += num_at(d, count).to_u64()
+        let docs = read_num(list, mut at)
+        let body = read_num(list, mut at).to_u64()
+        body += at
+        let doc: u64 = 0
+        // Weights were rounded up. When passages have become longer since, they grow at most as much.
+        let unit = HIGHEST / 255.0 * 1.000001 * std.num.max<f64>(1.0, w.avg * s.passages.to_f64() / std.num.max<u64>(s.tokens, 1).to_f64())
+        for _i in 0..docs {
+            doc += read_num(list, mut at).to_u64()
+            let n = read_num(list, mut at).to_u64()
+            let q = list[at]
+            at += 1
+            if w.gone[doc] {
+                let x = body
+                while x < body + n { if read_num(list, mut x) & 1 == 1 { let _ = read_num(list, mut x) }; hits -= 1 }
+            } else if ok.len == 0 || ok[doc] {
+                f.docs.push(doc.to_u32())
+                f.high.push(q.to_f64() * unit)
+                f.from.push((start + body).to_u32())
+                f.to.push((start + body + n).to_u32())
+                f.filed.push(true)
+            }
+            body += n
+        }
+    }
+    w.sums = sums
+    f.rarity = rarity_of(w.passages, hits)
+}
+
+@inline
+priv fn Words.size_at(w: Words, p: u64) -> u32 {
+    if p < w.a.passages { num_at(w.main.view_of(), w.a.at[P_SIZE] + p * 4) } else { num_at(w.extra.view_of(), w.b.at[P_SIZE] + (p - w.a.passages) * 4) }
+}
+
+/// `weight_of` for passage `p`.
+@inline
+priv fn Words.weigh(w: Words, f: u32, p: u64) -> f64 {
+    let n = w.size_at(p)
+    let x = f.to_f64();
+    (x * 2.2) / (x + if n < 1024 { w.drags[n.to_u64()] } else { drag_of(n, w.avg) })
+}
+
+/// Sorts the passages in `f.ps` from `begin` on into documents; returns how many count.
+priv fn Words.settle(w: Words, mut f: Finds, begin: u64, ok: [bool]) -> u64 {
+    let hits: u64 = 0
+    let doc: u64 = 0
+    let i = begin
+    while i < f.ps.len() {
+        doc += place_of(w.first[doc..w.first.len()], f.ps[i] + 1) - 1
+        let end = w.first[doc + 1]
+        let from = i
+        let high: f64 = 0.0
+        while i < f.ps.len() && f.ps[i] < end { let s = w.weigh(f.fs[i], f.ps[i].to_u64()); if s > high { high = s }; i += 1 }
+        if w.gone[doc] { continue }
+        hits += i - from
+        if ok.len != 0 && !ok[doc] { continue }
+        f.docs.push(doc.to_u32())
+        f.high.push(high)
+        f.from.push(from.to_u32())
+        f.to.push(i.to_u32())
+        f.filed.push(false)
+    }
+    hits
+}
+
+/// The passages of one document with the score of each word.
+priv struct Page { priv rows: Vec<u32>, priv scores: Vec<f64>, priv seen: u64 }
+
+/// What a document is worth: its score, how many of its passages match, and the best of them. The
+/// passage with the name counts for the score only.
+@derive(Copy)
+priv struct Worth { priv score: f64, priv count: u64, priv row: u32, priv top: f64 }
+
+/// The exact score of a document: its best passage for each word, added up, and its best passage,
+/// where one gets more for each further word. `at`: its place in each word's list, or NONE. With
+/// `keep`, its passages go into `out`.
+priv fn Words.appraise(w: Words, finds: [Finds], at: [u32], doc: u64, mut pages: Vec<Page>, keep: bool, mut out: Vec<Spot>) -> Worth {
+    let sum: f64 = 0.0
+    let worth = Worth { score: 0.0, count: 0, row: NONE, top: 0.0 }
+    let name = w.first[doc]
+    for k in 0..at.len {
+        if pages.len() <= k { pages.push(Page { rows: [], scores: [], seen: 0 }) }
+        pages[k].rows.clear()
+        pages[k].scores.clear()
+        pages[k].seen = 0
+        if at[k] == NONE { continue }
+        let j = at[k].to_u64()
+        let most: f64 = 0.0
+        let from = finds[k].from[j].to_u64()
+        let to = finds[k].to[j].to_u64()
+        let rarity = finds[k].rarity
+        if finds[k].filed[j] {
+            let list = w.main.view_of()[from..to]
+            let x: u64 = 0
+            let p = w.first[doc]
+            while x < list.len {
+                let v = read_num(list, mut x)
+                p += v >> 1
+                let s = rarity * w.weigh(if v & 1 == 0 { 1 } else { read_num(list, mut x) }, p.to_u64())
+                if s > most { most = s }
+                pages[k].rows.push(p)
+                pages[k].scores.push(s)
+            }
+        } else {
+            for i in from..to {
+                let p = finds[k].ps[i]
+                let s = rarity * w.weigh(finds[k].fs[i], p.to_u64())
+                if s > most { most = s }
+                pages[k].rows.push(p)
+                pages[k].scores.push(s)
+            }
+        }
+        sum += most
+    }
+    if keep { out.clear() }
+    let near: f64 = 0.0
+    loop {
+        let row = NONE
+        for k in 0..at.len { let i = pages[k].seen; if i < pages[k].rows.len() && pages[k].rows[i] < row { row = pages[k].rows[i] } }
+        if row == NONE { worth.score = sum + near; return worth }
+        let s: f64 = 0.0
+        let first = true
+        for k in 0..at.len {
+            let i = pages[k].seen
+            if i >= pages[k].rows.len() || pages[k].rows[i] != row { continue }
+            s = if first { pages[k].scores[i] } else { s + pages[k].scores[i] + 1.0 }
+            first = false
+            pages[k].seen = i + 1
+        }
+        if s > near { near = s }
+        if row != name { worth.count += 1; if s > worth.top || worth.row == NONE { worth.top = s; worth.row = row } }
+        if keep { out.push(Spot { row: row.to_i64(), score: s }) }
+    }
+}
+
+@derive(Copy)
+priv struct Best { priv score: f64, priv order: u64, priv at: u64, priv worth: Worth }
+
+/// Keeps `best` in order, highest first, with at most `limit`; equal scores go by `order`.
+priv fn offer(mut best: Vec<Best>, b: Best, limit: u64) {
+    if best.len() == limit { let l = best[limit - 1]; if l.score > b.score || (l.score == b.score && l.order < b.order) { return }; best.truncate(limit - 1) }
+    let lo: u64 = 0
+    let hi = best.len()
+    while lo < hi { let mid = (lo + hi) / 2; let m = best[mid]; if m.score > b.score || (m.score == b.score && m.order < b.order) { lo = mid + 1 } else { hi = mid } }
+    best.push(b)
+    let i = best.len() - 1
+    while i > lo { best[i] = best[i - 1]; i -= 1 }
+    best[lo] = b
+}
+
+/// The `limit` best files for `terms`, how many there are, and whether they have every word. `.None`
+/// when only the full-text table can tell. `whole`: with all their passages; else with the best one.
+pub fn Words.find(mut w: Words, terms: [Term], ok: [bool], limit: u64, whole: bool) -> Option<(Vec<Candidate>, u64, bool)> {
+    if !w.ready || terms.len == 0 || limit == 0 { return .None }
+    let asked: Vec<(Vec<u8>, bool)> = []
+    for t in terms { let Some(x) = single_word(t) else { return .None }; asked.push(x) }
+    let n = asked.len()
+    let out: Vec<Candidate> = []
+    if n == 1 && ok.len == 0 && !w.changed && !whole && limit <= TOPS {
+        if w.ready_answer(asked[0].0, asked[0].1, limit) is .Some(x) { return .Some((x.0.clone(), x.1, true)) }
+    }
+    let finds = std.mem.take(mut w.finds)
+    while finds.len() < n { finds.push(Finds { docs: [], high: [], from: [], to: [], filed: [], ps: [], fs: [], rarity: 0.0 }) }
+    for k in 0..n { w.gather(mut finds[k], asked[k].0, asked[k].1, ok) }
+    let pages: Vec<Page> = []
+    // Files with every word: walk the shortest list and look for each in the others.
+    let docs: Vec<u32> = []
+    let at: Vec<u32> = []
+    let score: Vec<f64> = []
+    // Files with equal scores go by the first word they have and then by number. A place in `docs`
+    // won't do: the documents of the small file come after all of the large one.
+    let order: Vec<u64> = []
+    let small: u64 = 0
+    for k in 1..n { if finds[k].docs.len() < finds[small].docs.len() { small = k } }
+    let cur = Vec.filled<u64>(n, 0)
+    for i in 0..finds[small].docs.len() {
+        let doc = finds[small].docs[i]
+        let all = true
+        for k in 0..n {
+            if k == small { cur[k] = i; continue }
+            let list = finds[k].docs.view_of()
+            let c = cur[k]
+            let step: u64 = 1
+            while c + step < list.len && list[c + step] < doc { c += step; step *= 2 }
+            c += place_of(list[c..std.num.min<u64>(c + step + 1, list.len)], doc)
+            cur[k] = c
+            if c >= list.len || list[c] != doc { all = false; break }
+        }
+        if !all { continue }
+        docs.push(doc)
+        order.push(w.ids[doc.to_u64()].to_u64())
+        for k in 0..n { at.push(cur[k].to_u32()) }
+    }
+    let complete = docs.len() > 0
+    let best: Vec<Best> = []
+    let files: u64 = 0
+    let spots: Vec<Spot> = []
+    if complete {
+        files = docs.len()
+        for j in 0..docs.len() { let s: f64 = 0.0; for k in 0..n { s += finds[k].rarity * finds[k].high[at[j * n + k].to_u64()] }; score.push(s) }
+        // The files that could do best come first; the others must be able to reach the last of them.
+        let seed: Vec<Best> = []
+        let none = Worth { score: 0.0, count: 0, row: NONE, top: 0.0 }
+        for j in 0..docs.len() { offer(mut seed, Best { score: score[j], order: order[j], at: j, worth: none }, limit) }
+        let least = seed[seed.len() - 1]
+        for b in seed {
+            let x = w.appraise(finds.view_of(), at[b.at * n..b.at * n + n], docs[b.at].to_u64(), mut pages, false, mut spots)
+            offer(mut best, Best { score: x.score, order: b.order, at: b.at, worth: x }, limit)
+        }
+        for j in 0..docs.len() {
+            if best.len() == limit && score[j] + score[j] + (n - 1).to_f64() < best[limit - 1].score { continue }
+            // Those in `seed` are done.
+            if score[j] > least.score || (score[j] == least.score && order[j] <= least.order) { continue }
+            let x = w.appraise(finds.view_of(), at[j * n..j * n + n], docs[j].to_u64(), mut pages, false, mut spots)
+            offer(mut best, Best { score: x.score, order: order[j], at: j, worth: x }, limit)
+        }
+    } else {
+        // No file has them all. The closest: those with the words that say the most.
+        let weight: f64 = 0.0
+        let says: Vec<f64> = []
+        for k in 0..n { let r = std.f64.ln(1.0 + w.count_docs().to_f64() / (finds[k].docs.len().to_f64() + 0.5)); says.push(r); weight += r }
+        let slot = Vec.filled<u32>(w.ids.len(), NONE)
+        let has: Vec<f64> = []
+        for k in 0..n {
+            for i in 0..finds[k].docs.len() {
+                let doc = finds[k].docs[i].to_u64()
+                if slot[doc] == NONE { slot[doc] = docs.len().to_u32(); docs.push(doc.to_u32()); order.push((k << 32) | w.ids[doc].to_u64()); score.push(0.0); has.push(0.0); for _q in 0..n { at.push(NONE) } }
+                let j = slot[doc].to_u64()
+                at[j * n + k] = i.to_u32()
+                has[j] += says[k]
+                score[j] += finds[k].rarity * finds[k].high[i]
+            }
+        }
+        for j in 0..docs.len() {
+            if has[j] < weight * 0.4 { continue }
+            files += 1
+            let base = has[j] / weight * 100.0
+            if best.len() == limit && base + score[j] + score[j] + (n - 1).to_f64() < best[limit - 1].score { continue }
+            let x = w.appraise(finds.view_of(), at[j * n..j * n + n], docs[j].to_u64(), mut pages, false, mut spots)
+            offer(mut best, Best { score: base + x.score, order: order[j], at: j, worth: x }, limit)
+        }
+    }
+    for b in best {
+        let j = b.at
+        let doc = docs[j].to_u64()
+        let mask: u64 = 0
+        for k in 0..n { if at[j * n + k] != NONE { mask = mask | (1u64 << k) } }
+        let base = (w.ids[doc].to_i64() << 16) - w.first[doc].to_i64()
+        let list: Vec<Spot> = []
+        if whole {
+            let _ = w.appraise(finds.view_of(), at[j * n..j * n + n], doc, mut pages, true, mut spots)
+            for s in spots { list.push(Spot { row: s.row + base, score: s.score }) }
+        } else if b.worth.row != NONE { list.push(Spot { row: b.worth.row.to_i64() + base, score: b.worth.top }) }
+        out.push(Candidate { doc: w.ids[doc].to_i64(), mask, score: b.score, spots: list, count: if whole { 0 } else { b.worth.count } })
+    }
+    w.finds = finds;
+    .Some((out, files, complete))
+}
+
+/// How many documents there are.
+priv fn Words.count_docs(w: Words) -> u64 {
+    let n = w.ids.len()
+    if w.changed { for g in w.gone { if g { n -= 1 } } }
+    n
+}
+
+/// The answer for one common word, worked out when the file was made.
+priv fn Words.ready_answer(w: Words, word: [u8], prefix: bool, limit: u64) -> Option<(Vec<Candidate>, u64)> {
+    let d = w.main.view_of()
+    let from = seek_word(d, w.a, word, false)
+    let to = if prefix { seek_word(d, w.a, word, true) } else if from < w.a.words && std.bytes.cmp(name_in(d, w.a.at[P_TOFF], w.a.at[P_TBLOB], from), word) is .Equal { from + 1 } else { from }
+    if from == to { return .None }
+    let top = if to - from == 1 { num_at(d, w.a.at[P_TTOP] + from * 4) } else {
+        match start_entry(d, w.a, word) { .Some(x) => num_at(d, w.a.at[P_PTOP] + x * 4), .None => NONE }
+    }
+    if top == NONE { return .None }
+    let r = w.a.at[P_TOPS] + top.to_u64() * (4 + TOPS * 12)
+    let files = num_at(d, r).to_u64()
+    let out: Vec<Candidate> = []
+    for i in 0..std.num.min<u64>(limit, files) {
+        let doc = num_at(d, r + 4 + i * 12).to_u64()
+        let p = num_at(d, r + 8 + i * 12)
+        let id = w.ids[doc].to_i64()
+        let spots: Vec<Spot> = []
+        if p != NONE { spots.push(Spot { row: (id << 16) + (p - w.first[doc]).to_i64(), score: 1.0 }) }
+        out.push(Candidate { doc: id, mask: 1, score: 0.0, spots, count: num_at(d, r + 12 + i * 12).to_u64() })
+    };
+    .Some((out, files))
+}
+
+/// The files that the filters leave, from those that `allowed` names.
+pub fn Words.flags(w: Words, files: Map<i64, i64>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for id in w.ids { out.push(files.contains(id.to_i64())) }
+    out
+}

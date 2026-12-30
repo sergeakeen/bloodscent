@@ -1,0 +1,317 @@
+/// The command line.
+namespace bloodscent
+
+priv const VERSION: str = "0.6.0"
+
+priv const USAGE: str = """
+bloodscent 0.6.0 - private full-text search for your documents
+
+  bloodscent index FOLDER...    index folders, or bring them up to date
+  bloodscent update             bring every indexed folder up to date
+  bloodscent watch [FOLDER...]  keep the index up to date by itself until you press Ctrl+C
+  bloodscent search WORDS...    find files, best first, with the page or line
+  bloodscent grep REGEX [FILTERS]  find lines by a regular expression, also inside PDF and Office files
+  bloodscent read FILE          print a document's text; FILE is a path or a number such as d12
+  bloodscent status             show what is indexed (--failed lists files without text)
+  bloodscent forget FOLDER      remove a folder from the index
+  bloodscent mcp [FOLDER...]    serve search, read and status to an AI agent, over stdin and stdout;
+                                with folders, only the documents in those
+
+Search:  "two words"   a phrase             inv*          words that start with inv
+         -draft        without this word    type:pdf      only this kind (type:pdf,docx)
+         in:contracts  only in such paths   after:2025-03 changed since (also before:)
+         Quote the phrase for your shell too: bloodscent search '"net profit" type:pdf'
+
+Grep:    -i  upper and lower case are the same     -w  whole words only
+         -F  plain text, not a regular expression  -l  only list the files
+         Filters as for search: bloodscent grep 'INV-[0-9]{4}' type:pdf in:bills
+
+Options: --limit N       files to show (10; grep: 20)
+         --passages N    passages to show for each file (1; grep: lines, 5)
+         --max-tokens N  whole passages, as many as fit in about N tokens
+         --pages A-B     read: only these pages     --lines A-B  read: only these lines
+         --fresh         search, grep: look for changed files first
+         --json          machine-readable output
+         --db FILE       use another index file
+
+Exit status: 0 found, 1 nothing found, 2 wrong usage, 3 something failed.
+It only reads your documents, never changes them, and has no network access.
+"""
+
+priv struct Args {
+    priv verb: str
+    priv words: Vec<str>
+    priv db: str
+    priv limit: u64
+    priv passages: u64
+    priv max_tokens: u64
+    priv pages: Option<(u64, u64)>
+    priv lines: Option<(u64, u64)>
+    priv json: bool
+    priv failed: bool
+    priv fresh: bool
+    /// The one-letter options of `grep`.
+    priv flags: str
+}
+
+/// What to print when the command line makes no sense.
+priv struct Usage { priv problem: str }
+
+priv fn parse_args(argv: [str]) -> Args fails { Usage } {
+    let a = Args { verb: "", words: [], db: "", limit: 0, passages: 0, max_tokens: 0, pages: .None, lines: .None, json: false, failed: false, fresh: false, flags: "" }
+    let i: u64 = 0
+    let literal = false
+    while i < argv.len() {
+        let s = argv[i].clone()
+        i += 1
+        if a.verb == "grep" && !literal && s.len() > 1 && s.starts_with("-") && !s.starts_with("--") {
+            // Line numbers, extended syntax and searching folders are what grep does here anyway.
+            for k in 1..s.len() { if !"iwFlnErH".contains(s[k..k + 1]) { fail Usage { problem: "unknown option $s; put -- before a pattern that starts with -" } } }
+            a.flags.push(s[1..s.len()])
+            continue
+        }
+        if literal || !s.starts_with("--") {
+            if a.verb.is_empty() { a.verb = s } else { a.words.push(s) }
+            continue
+        }
+        match s {
+            "--" => { literal = true },
+            "--json" => { a.json = true },
+            "--failed" => { a.failed = true },
+            "--fresh" => { a.fresh = true },
+            "--help" => { a.verb = "help" },
+            "--version" => { a.verb = "version" },
+            "--db" | "--limit" | "--passages" | "--max-tokens" | "--pages" | "--lines" => {
+                if i >= argv.len() { fail Usage { problem: "$s needs a value" } }
+                let v = argv[i].clone()
+                i += 1
+                match s {
+                    "--db" => { a.db = v },
+                    "--limit" => { a.limit = number(s, v, 1000)? },
+                    "--passages" => { a.passages = number(s, v, 100)? },
+                    "--max-tokens" => { a.max_tokens = number(s, v, 1_000_000)? },
+                    "--pages" => { a.pages = .Some(range(s, v)?) },
+                    _ => { a.lines = .Some(range(s, v)?) },
+                }
+            },
+            _ => fail Usage { problem: "unknown option $s" },
+        }
+    }
+    let grep = a.verb == "grep"
+    if a.limit == 0 { a.limit = if grep { 20 } else { 10 } }
+    if a.passages == 0 { a.passages = if grep { 5 } else { 1 } }
+    a
+}
+
+priv fn number(name: str, v: str, most: u64) -> u64 fails { Usage } {
+    let n = std.num.parse_u64(v) catch { _ => fail Usage { problem: "$name needs a number" } }
+    if n == 0 || n > most { fail Usage { problem: "$name must be between 1 and $most" } }
+    n
+}
+
+/// `4` or `4-6`.
+priv fn range(name: str, v: str) -> (u64, u64) fails { Usage } {
+    let ends: Vec<u64> = []
+    for p in v.split("-") { ends.push(number(name, p.clone(), 1_000_000_000)?) }
+    if ends.len() == 0 || ends.len() > 2 || ends[0] > ends[ends.len() - 1] { fail Usage { problem: "$name needs a range such as 4 or 4-6" } }
+    (ends[0], ends[ends.len() - 1])
+}
+
+/// Where the index lives unless `--db` says otherwise; `None` when there is no home folder.
+pub fn default_db() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("BLOODSCENT_DB") is .Some(p) { if !p.is_empty() { return .Some(p) } }
+    let base = if on_windows() { std.sys.Env.var("LOCALAPPDATA") ?? "" } else {
+        let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+        if !xdg.is_empty() { xdg } else {
+            let home = std.sys.Env.var("HOME") ?? ""
+            if home.is_empty() { "" } else { std.path.join(home, ".local/share") }
+        }
+    }
+    if base.is_empty() { return .None };
+    .Some(inside(inside(base, "bloodscent", on_windows()), "index.db", on_windows()))
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let argv = std.os.args()
+        if argv.len() > 0 && argv[0] == WORKER_VERB {
+            run_worker(argv.view_of()[1..argv.len()]) catch { _ => return 1 }
+            return 0
+        }
+        try { run(argv.view_of())? } catch {
+            Usage { problem } => { std.sys.Stdio.eprintln("bloodscent: $problem\nTry: bloodscent --help"); 2 },
+            std.sys.IoError { path, kind } => {
+                // `bloodscent search x | head` closes the pipe early; that isn't a failure.
+                if kind is .BrokenPipe { return 0 }
+                std.sys.Stdio.eprintln("bloodscent: $path: $kind")
+                3
+            },
+            e => { std.sys.Stdio.eprintln("bloodscent: ${db_message(e)}"); 3 },
+        }
+    }
+}
+
+priv fn run(argv: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { Usage, std.sys.IoError, bsqlite.Error } {
+    let a = parse_args(argv)?
+    if a.verb.is_empty() || a.verb == "help" { std.sys.Stdio.write_out(USAGE)?; return 0 }
+    if a.verb == "version" { std.sys.Stdio.write_out("bloodscent $VERSION\n")?; return 0 }
+    let path = if a.db.is_empty() { default_db() ?? fail Usage { problem: "no home folder found; choose an index file with --db" } } else { a.db.clone() }
+    match a.verb {
+        "index" => {
+            if a.words.len() == 0 { fail Usage { problem: "name a folder to index" } }
+            let roots = folders_of(a.words.view_of())?
+            let _ = prepare_index(path, roots.view_of())?
+            for r in roots { let _ = update_one(path, r)? }
+            trim_index(path)
+            let _ = finish_check(path, { || true })?
+            0
+        },
+        "update" => {
+            need_index(path)?
+            for r in prepare_index(path, [])? { let _ = update_one(path, r)? }
+            trim_index(path)
+            let _ = finish_check(path, { || true })?
+            0
+        },
+        "watch" => {
+            let roots = folders_of(a.words.view_of())?
+            if roots.len() == 0 { need_index(path)? }
+            watch(path, roots.view_of())?
+            0
+        },
+        "search" => {
+            let q = parse_query(join_words(a.words))
+            if !q.problem.is_empty() { fail Usage { problem: q.problem } }
+            if q.is_empty() { fail Usage { problem: "nothing to search for" } }
+            need_index(path)?
+            if a.fresh { refresh_if_free(path)? }
+            run_search(path, q, a)?
+        },
+        "grep" => {
+            if a.words.len() == 0 { fail Usage { problem: "nothing to look for" } }
+            let p = compile_pattern(a.words[0], a.flags)?
+            let q = only_filters(join_words(a.words.view_of()[1..a.words.len()]))?
+            need_index(path)?
+            if a.fresh { refresh_if_free(path)? }
+            run_grep(path, p, q, a)?
+        },
+        "read" => {
+            if a.words.len() != 1 { fail Usage { problem: "name one file to read" } }
+            need_index(path)?
+            read_document(path, a.words[0], a)?
+        },
+        "mcp" => { let roots = folders_of(a.words.view_of())?; need_index(path)?; serve(path, roots) },
+        "status" => { need_index(path)?; show_status(path, a.failed, a.json)?; 0 },
+        "forget" => {
+            if a.words.len() != 1 { fail Usage { problem: "name one folder to forget" } }
+            need_index(path)?
+            forget_folder(path, full_path(a.words[0])?)?
+            0
+        },
+        _ => fail Usage { problem: "unknown command ${a.verb}" },
+    }
+}
+
+/// The full paths of `words`, each of which must name a folder.
+priv fn folders_of(words: [str]) -> Vec<str> needs { std.sys.Fs } fails { Usage, std.sys.IoError } {
+    let out: Vec<str> = []
+    for w in words {
+        let full = full_path(w)?
+        if !(std.sys.Fs.stat(full)?.kind is .Dir) { fail Usage { problem: "$w is not a folder" } }
+        out.push(full)
+    }
+    out
+}
+
+/// Checks the folders again and again, and says something only when the index changed.
+priv fn watch(path: str, added: [str]) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let first = true
+    loop {
+        let check_ms: u64 = 0
+        try {
+            let fresh: Vec<str> = []
+            if first { for f in added { fresh.push(f.clone()) } }
+            for r in prepare_index(path, fresh.view_of())? {
+                if first { check_ms += update_one(path, r)?; continue }
+                let t1 = std.perf.now_ns()
+                let sum = index_folder(path, std.sys.Process.self_path()?, r, { _done, _total => true })?
+                check_ms += sum.check_ms
+                if sum.added + sum.failed + sum.removed > 0 {
+                    std.sys.Stdio.write_out("$r\n  ${sum.added + sum.failed} files read, ${sum.removed} removed in ${duration((std.perf.now_ns() - t1) / 1_000_000)}\n")?
+                }
+            }
+            let t2 = std.perf.now_ns()
+            if !keep_words(path, { || true })? { check_ms += (std.perf.now_ns() - t2) / 1_000_000 }
+            if first { std.sys.Stdio.eprintln("Watching for changes. Press Ctrl+C to stop.") }
+            first = false
+        } catch {
+            // Another command is writing; the next check catches up.
+            bsqlite.Error.Busy => {},
+            e => fail e,
+        }
+        std.time.sleep(std.time.millis(pause_after(check_ms).to_i64()))
+    }
+}
+
+priv fn need_index(path: str) needs { std.sys.Fs } fails { Usage, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { fail Usage { problem: "nothing is indexed yet; start with: bloodscent index FOLDER" } }
+}
+
+/// The shell strips the quotes from `"annual report"`, so an argument with spaces is a phrase.
+priv fn join_words(words: [str]) -> str {
+    let q = ""
+    for w in words {
+        if !q.is_empty() { q.push(" ") }
+        if words.len() > 1 && w.contains(" ") && !w.contains("\"") { q.push("\""); q.push(w); q.push("\"") } else { q.push(w) }
+    }
+    q
+}
+
+/// Returns the time it took to look for changes, in milliseconds.
+priv fn update_one(path: str, root: str) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    std.sys.Stdio.eprintln("$root")
+    let t0 = std.perf.now_ns()
+    let progress = std.sys.Stdio.is_tty(2)
+    let sum = index_folder(path, std.sys.Process.self_path()?, root, { done, total =>
+        if progress { std.sys.Stdio.eprintln("  $done of $total files") }
+        true
+    })?
+    std.sys.Stdio.write_out("  ${sum.added} files read, ${sum.unchanged} unchanged, ${sum.removed} removed in ${duration((std.perf.now_ns() - t0) / 1_000_000)}\n")?
+    if sum.failed > 0 { std.sys.Stdio.write_out("  ${sum.failed} files have no searchable text; see: bloodscent status --failed\n")? }
+    for d in sum.skipped_folders { std.sys.Stdio.eprintln("  could not open $d; its index entries were left as they were") }
+    sum.check_ms
+}
+
+/// Milliseconds for people: `850 ms`, `39.4 s`, `2 min 5 s`, `1 h 4 min`.
+pub fn duration(ms: u64) -> str {
+    if ms < 1000 { return "$ms ms" }
+    if ms < 60_000 { return "${ms / 1000}.${ms % 1000 / 100} s" }
+    let s = ms / 1000
+    if s < 3600 { "${s / 60} min ${s % 60} s" } else { "${s / 3600} h ${s % 3600 / 60} min" }
+}
+
+priv fn drop_root(path: str, root: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_writer(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("DELETE FROM roots WHERE path = ?1", [bsqlite.OwnedVal.text(root)])?
+}
+
+priv fn forget_folder(path: str, root: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let _ = prepare_index(path, [])?
+    // First, so that a check running meanwhile doesn't read the files again.
+    drop_root(path, root)?
+    let rows = known_files(path)?
+    let ids: Vec<i64> = []
+    for i in 0..rows.len() { if is_under(cell_str(rows, i, 0), root) { ids.push(cell_int(rows, i, 1)) } }
+    let all = ids.len() == rows.len()
+    if all { drop_all_docs(path)?; clean_words(path, []) }
+    let progress = std.sys.Stdio.is_tty(2)
+    if !all { let _ = drop_docs(path, ids.view_of(), { done =>
+        if progress && done % 1000 == 0 { std.sys.Stdio.eprintln("  $done of ${ids.len()} files") }
+        true
+    })? }
+    // Forgotten all the same when this fails, only the file stays large.
+    shrink_index(path) catch { e => std.sys.Stdio.eprintln("The index could not be made smaller: ${db_message(e)}") }
+    let _ = keep_words(path, { || true })?
+    std.sys.Stdio.write_out("Forgot ${ids.len()} files of $root. The files themselves were not touched.\n")?
+}

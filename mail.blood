@@ -1,0 +1,290 @@
+/// Saved emails (`.eml`), web pages, and text in the older Cyrillic encodings.
+namespace bloodscent
+
+/// 0x80..0xBF of Windows-1251; the letters after them follow Unicode's order.
+priv const HIGH_1251: [u16; 64] = [
+    0x402, 0x403, 0x201A, 0x453, 0x201E, 0x2026, 0x2020, 0x2021, 0x20AC, 0x2030, 0x409, 0x2039, 0x40A, 0x40C, 0x40B, 0x40F,
+    0x452, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x20, 0x2122, 0x459, 0x203A, 0x45A, 0x45C, 0x45B, 0x45F,
+    0xA0, 0x40E, 0x45E, 0x408, 0xA4, 0x490, 0xA6, 0xA7, 0x401, 0xA9, 0x404, 0xAB, 0xAC, 0xAD, 0xAE, 0x407,
+    0xB0, 0xB1, 0x406, 0x456, 0x491, 0xB5, 0xB6, 0xB7, 0x451, 0x2116, 0x454, 0xBB, 0x458, 0x405, 0x455, 0x457,
+]
+
+/// The letters 0xC0..0xDF of KOI8-R, as offsets from `а`.
+priv const LETTERS_KOI8: [u8; 32] = [30, 0, 1, 22, 4, 5, 20, 3, 21, 8, 9, 10, 11, 12, 13, 14, 15, 31, 16, 17, 18, 19, 6, 2, 28, 27, 7, 24, 29, 25, 23, 26]
+
+pub fn from_windows_1251(data: [u8]) -> str {
+    let out = ""
+    for b in data {
+        let c: u32 = if b < 0x80 { b.to_u32() } else if b < 0xC0 { HIGH_1251[(b - 0x80).to_u64()].to_u32() } else { 0x410 + (b - 0xC0).to_u32() }
+        push_code(mut out, c)
+    }
+    out
+}
+
+pub fn from_koi8(data: [u8]) -> str {
+    let out = ""
+    for b in data {
+        let c: u32 = if b < 0x80 { b.to_u32() } else if b == 0xA3 { 0x451 } else if b == 0xB3 { 0x401 } else if b < 0xC0 { 0x20 }
+            else if b < 0xE0 { 0x430 + LETTERS_KOI8[(b - 0xC0).to_u64()].to_u32() } else { 0x410 + LETTERS_KOI8[(b - 0xE0).to_u64()].to_u32() }
+        push_code(mut out, c)
+    }
+    out
+}
+
+priv fn push_code(mut out: str, c: u32) { std.text.push_char(mut out, std.text.Char.check(c) ?? std.text.windows_1252_char('?')) }
+
+/// Text in an unnamed 8-bit encoding. Cyrillic text is words of high letters; Western text has them
+/// here and there among plain ones.
+priv fn from_unknown(data: [u8]) -> str {
+    let runs: u64 = 0
+    let plain: u64 = 0
+    let lower_1251: u64 = 0
+    let lower_koi8: u64 = 0
+    let n = std.num.min<u64>(data.len(), 65_536)
+    for i in 0..n {
+        let b = data[i]
+        if is_letter(b) { plain += 1 }
+        if b >= 0xC0 {
+            if i > 0 && data[i - 1] >= 0xC0 { runs += 1 }
+            if b >= 0xE0 { lower_1251 += 1 } else { lower_koi8 += 1 }
+        }
+    }
+    if runs * 3 < plain || runs < 2 { return std.text.from_windows_1252(data) }
+    if lower_koi8 > lower_1251 { from_koi8(data) } else { from_windows_1251(data) }
+}
+
+priv fn in_charset(data: [u8], name: str) -> str {
+    let n = std.text.ascii_lower_str(name)
+    if n.contains("1251") { return from_windows_1251(data) }
+    if n.contains("koi8") { return from_koi8(data) }
+    if n.contains("1252") || n.contains("8859-1") { return std.text.from_windows_1252(data) }
+    std.text.from_utf8_slice(data) catch { std.Malformed { .. } => from_unknown(data) }
+}
+
+priv fn base64_value(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b - 'A' } else if b >= 'a' && b <= 'z' { b - 'a' + 26 } else if b >= '0' && b <= '9' { b - '0' + 52 }
+    else if b == '+' || b == '-' { 62 } else if b == '/' || b == '_' { 63 } else { 255 }
+}
+
+/// Decodes base64, skipping line ends and anything else that isn't part of it.
+priv fn unbase64(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let bits: u32 = 0
+    let have: u32 = 0
+    for b in data {
+        let v = base64_value(b)
+        if v == 255 { continue }
+        bits = ((bits << 6) | v.to_u32()) & 0xFFFFFF
+        have += 6
+        if have >= 8 { have -= 8; out.push(((bits >> have) & 255).to_u8()) }
+    }
+    out
+}
+
+/// Decodes quoted-printable; `_` is a space in headers.
+priv fn unquote(data: [u8], header: bool) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        if b == '=' && i + 1 < data.len() {
+            if data[i + 1] == '\n' { i += 2; continue }
+            if data[i + 1] == '\r' { i += 3; continue }
+            if i + 2 < data.len() {
+                let (a, c) = (hex_value(data[i + 1]), hex_value(data[i + 2]))
+                if a < 16 && c < 16 { out.push(a * 16 + c); i += 3; continue }
+            }
+        }
+        out.push(if header && b == '_' { ' ' } else { b })
+        i += 1
+    }
+    out
+}
+
+priv fn copy_of(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data { out.push(b) }
+    out
+}
+
+priv fn hex_value(b: u8) -> u8 { if b >= '0' && b <= '9' { b - '0' } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { 255 } }
+
+priv fn find_from(s: [u8], what: str, from: u64) -> Option<u64> {
+    if what.len() == 0 { return .None }
+    let i = from
+    while i + what.len() <= s.len() {
+        let same = true
+        for k in 0..what.len() { if s[i + k] != what.byte(k) { same = false; break } }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// `=?utf-8?B?...?=` words in a header.
+pub fn header_text(raw: str) -> str {
+    let data = std.bytes.of_str(raw)
+    let d = data.view_of()
+    let out = ""
+    let i: u64 = 0
+    let coded = false
+    while i < d.len() {
+        let start = find_from(d, "=?", i) ?? d.len()
+        let gap = std.text.from_utf8_slice(d[i..start]) catch { std.Malformed { .. } => from_unknown(d[i..start]) }
+        // White space between two encoded words isn't part of the text.
+        if !(coded && gap.trim().is_empty() && start < d.len()) { out.push(gap) }
+        if start == d.len() { break }
+        let q1 = find_from(d, "?", start + 2) ?? d.len()
+        let q2 = find_from(d, "?", q1 + 1) ?? d.len()
+        let end = find_from(d, "?=", q2 + 1) ?? d.len()
+        if end == d.len() { out.push("=?"); i = start + 2; coded = false; continue }
+        let bytes = if d[q1 + 1] == 'B' || d[q1 + 1] == 'b' { unbase64(d[q2 + 1..end]) } else { unquote(d[q2 + 1..end], true) }
+        out.push(in_charset(bytes.view_of(), std.text.from_utf8_lossy(d[start + 2..q1])))
+        i = end + 2
+        coded = true
+    }
+    out
+}
+
+/// A header's value, continuation lines joined; empty when it's missing. `head` ends before the blank line.
+priv fn header(head: str, name: str) -> str {
+    let out = ""
+    let on = false
+    for line in head.split("\n") {
+        let l = line.replace("\r", "")
+        if l.starts_with(" ") || l.starts_with("\t") { if on { out.push(" ${l.trim()}") }; continue }
+        if on { break }
+        if l.len() > name.len() && l.byte(name.len()) == ':' && std.text.ascii_lower_str(l[0..name.len()].clone()) == name { on = true; out.push(l[name.len() + 1..l.len()].trim()) }
+    }
+    out
+}
+
+/// `charset` in `text/plain; charset="utf-8"`.
+priv fn parameter(value: str, name: str) -> str {
+    for p in value.split(";") {
+        let t = p.trim().clone()
+        let low = std.text.ascii_lower_str(t.clone())
+        if low.starts_with("$name=") { let v = t[name.len() + 1..t.len()].clone(); return v.replace("\"", "").trim().clone() }
+    }
+    ""
+}
+
+priv fn extract_eml(data: [u8]) -> Extracted {
+    let out = ""
+    let files: Vec<str> = []
+    push_mail_part(data, true, 0, mut out, mut files)
+    if files.len() > 0 {
+        out.push("\nAttachments:")
+        for f in files { out.push(" $f") }
+        out.push("\n")
+    }
+    finish_text(move out, "the message is empty")
+}
+
+priv fn push_mail_part(data: [u8], top: bool, depth: u64, mut out: str, mut files: Vec<str>) {
+    if depth > 8 || out.len() > MAX_TEXT { return }
+    let unix = find_from(data, "\n\n", 0) ?? data.len()
+    let dos = find_from(data, "\n\r\n", 0) ?? data.len()
+    let end = std.num.min<u64>(unix, dos)
+    let raw = data[0..end]
+    let head = std.text.from_utf8_slice(raw) catch { std.Malformed { .. } => from_unknown(raw) }
+    let at = std.num.min<u64>(end + (if dos < unix { 3 } else { 2 }), data.len())
+    let body = data[at..data.len()]
+    if top { for n in ["Subject", "From", "To", "Cc", "Date"] { let v = header(head, std.text.ascii_lower_str(n)); if !v.is_empty() { out.push("$n: ${header_text(v)}\n") } }; out.push("\n") }
+    let kind = header(head, "content-type")
+    let low = std.text.ascii_lower_str(kind)
+    if low.starts_with("multipart/") {
+        let mark = "--${parameter(kind, "boundary")}"
+        if mark.len() < 3 { return }
+        let parts: Vec<(u64, u64)> = []
+        let from = find_from(body, mark, 0) ?? body.len()
+        while from < body.len() {
+            let start = std.num.min<u64>(from + mark.len(), body.len())
+            if start + 1 < body.len() && body[start] == '-' && body[start + 1] == '-' { break }
+            let next = find_from(body, mark, start) ?? body.len()
+            let s = start
+            while s < next && body[s] != '\n' { s += 1 }
+            if s + 1 < next { parts.push((s + 1, next)) }
+            from = next
+        }
+        // The same message twice, as text and as a web page: the text will do.
+        if low.starts_with("multipart/alternative") {
+            for want in ["text/plain", "multipart/", "text/html"] {
+                for p in parts {
+                    let piece = body[p.0..p.1]
+                    let h = std.text.from_utf8_lossy(piece[0..std.num.min<u64>(piece.len(), 2000)])
+                    if std.text.ascii_lower_str(header(h, "content-type")).starts_with(want) { push_mail_part(piece, false, depth + 1, mut out, mut files); return }
+                }
+            }
+        }
+        for p in parts { push_mail_part(body[p.0..p.1], false, depth + 1, mut out, mut files) }
+        return
+    }
+    let name = parameter(header(head, "content-disposition"), "filename")
+    if name.is_empty() { name = parameter(kind, "name") }
+    if !name.is_empty() { files.push(header_text(name)); return }
+    if low.starts_with("message/") { push_mail_part(body, true, depth + 1, mut out, mut files); return }
+    if !low.is_empty() && !low.starts_with("text/") { return }
+    let coding = std.text.ascii_lower_str(header(head, "content-transfer-encoding"))
+    let bytes = if coding == "base64" { unbase64(body) } else if coding == "quoted-printable" { unquote(body, false) } else { copy_of(body) }
+    let text = in_charset(bytes.view_of(), parameter(kind, "charset"))
+    out.push(if low.starts_with("text/html") { html_text(text) } else { text })
+    out.push("\n")
+}
+
+priv const ENTITIES: [(str, str); 12] = [("amp", "&"), ("lt", "<"), ("gt", ">"), ("quot", "\""), ("apos", "'"), ("nbsp", " "), ("mdash", "—"), ("ndash", "–"), ("laquo", "«"), ("raquo", "»"), ("hellip", "…"), ("copy", "©")]
+
+/// Whether `what`, in lower case, stands at `at`, in any case.
+priv fn same_at(s: str, at: u64, what: str) -> bool {
+    if at + what.len() > s.len() { return false }
+    for k in 0..what.len() { let b = s.byte(at + k); if (if b >= 'A' && b <= 'Z' { b + 32 } else { b }) != what.byte(k) { return false } }
+    true
+}
+
+/// What a web page says, without its tags, scripts and styles. Line ends stay, so line numbers still
+/// fit the file.
+pub fn html_text(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '<' && i + 1 < s.len() && (is_letter(s.byte(i + 1)) || s.byte(i + 1) == '/' || s.byte(i + 1) == '!' || s.byte(i + 1) == '?') {
+            out.push(s[from..i])
+            let start = i
+            let e = i + 1
+            while e < s.len() && (is_letter(s.byte(e)) || s.byte(e) == '/') { e += 1 }
+            let tag = std.text.ascii_lower_str(s[i + 1..e].clone())
+            let stop = if tag == "script" || tag == "style" { "</$tag" } else if s[i..s.len()].starts_with("<!--") { "-->" } else { "" }
+            if !stop.is_empty() { while i < s.len() && !same_at(s, i, stop) { i += 1 } }
+            while i < s.len() && s.byte(i) != '>' { i += 1 }
+            i = std.num.min<u64>(i + 1, s.len())
+            for k in start..i { if s.byte(k) == '\n' { out.push("\n") } }
+            // Inline tags don't separate words.
+            if !" b i u em strong span a font small sup sub code /b /i /u /em /strong /span /a /font /small /sup /sub /code ".contains(" $tag ") { out.push(" ") }
+            from = i
+            continue
+        }
+        if b == '&' {
+            let e = i + 1
+            while e < s.len() && e < i + 10 && (is_letter(s.byte(e)) || (s.byte(e) >= '0' && s.byte(e) <= '9') || s.byte(e) == '#') { e += 1 }
+            if e < s.len() && s.byte(e) == ';' {
+                let name = s[i + 1..e].clone()
+                let put = ""
+                for p in ENTITIES { if p.0 == name { put = p.1.clone() } }
+                if name.starts_with("#") {
+                    let n: u64 = 0
+                    let hex = name.len() > 1 && (name.byte(1) == 'x' || name.byte(1) == 'X')
+                    let base: u64 = if hex { 16 } else { 10 }
+                    let first: u64 = if hex { 2 } else { 1 }
+                    for k in first..name.len() { let d = hex_value(name.byte(k)).to_u64(); if d < base && n < 0x110000 { n = n * base + d } }
+                    if n >= 32 && n < 0x110000 { push_code(mut put, n.to_u32()) }
+                }
+                if !put.is_empty() { out.push(s[from..i]); out.push(put); i = e + 1; from = i; continue }
+            }
+        }
+        i += 1
+    }
+    out.push(s[from..s.len()])
+    out
+}

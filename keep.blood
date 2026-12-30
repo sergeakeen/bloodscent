@@ -1,0 +1,122 @@
+/// Keeps the word index (`words.blood`) in step with the index.
+namespace bloodscent
+
+/// Changes up to this many passages, or a hundredth of all, go into the small file.
+priv const FEW: u64 = 2000
+/// Places in a word file are `u32`, and it is made in memory. Larger indexes keep to the full-text table.
+priv const MOST_PASSAGES: i64 = 4_000_000
+
+/// The list of changed documents. Triggers fill it, so older versions of bloodscent do too.
+priv fn watch_changes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if int_query(mut db, "SELECT count(*) FROM sqlite_schema WHERE name IN ('changes', 'doc_new', 'doc_gone')", [])? == 3 { return }
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS changes(seq INTEGER PRIMARY KEY, doc INTEGER NOT NULL)")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS doc_new AFTER INSERT ON docs BEGIN INSERT INTO changes(doc) VALUES (NEW.id); END")?
+    let _ = db.exec("CREATE TRIGGER IF NOT EXISTS doc_gone AFTER DELETE ON docs BEGIN INSERT INTO changes(doc) VALUES (OLD.id); END")?
+}
+
+/// Adds documents to `m`; `false` when there are more than `most` passages or `on_step` says stop.
+priv fn add_documents(mut db: bsqlite.Database, mut m: WordsMaker, ids: [i64], most: u64, on_step: () -> bool) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n: u64 = 0
+    for id in ids {
+        let rows = db.query_params("SELECT c0, c1 FROM words_content WHERE id BETWEEN ?1 AND ?2 ORDER BY id", [bsqlite.OwnedVal.Int(id << 16), bsqlite.OwnedVal.Int(((id + 1) << 16) - 1)])?
+        if rows.len() == 0 { continue }
+        n += rows.len()
+        if n > most { return false }
+        m.document(id)
+        for i in 0..rows.len() { m.passage(cell_str(rows, i, 0), cell_str(rows, i, 1)) }
+        if !on_step() { return false }
+    }
+    true
+}
+
+/// How many passages a word file has; 0 when it can't be used.
+priv fn passages_in(file: str) -> u64 needs { std.sys.Fs } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(file)) catch { _ => return 0 }
+    let n = match side_of(map.view_of()) { .Some(s) => s.passages, .None => 0 }
+    std.ReadMap.close(move map) catch { _ => {} }
+    n
+}
+
+/// What `keep_words` found out from the index: the maker with the text, whether it is for the small
+/// file, the large file, and the last change it knows.
+priv struct Draft { priv maker: WordsMaker, priv small: bool, priv main: i64, priv seq: i64 }
+
+/// Reads what a new word file needs; `.None` when none is needed or possible, or `on_step` says stop.
+priv fn draft_words(path: str, on_step: () -> bool) -> Option<Draft> needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let now = open_words(path, mut db)
+    let ready = now.ready
+    Words.close(move now)
+    if ready { return .None }
+    let main = int_query(mut db, "SELECT coalesce(max(value), 0) FROM facts WHERE name = 'words_main'", [])?
+    let seq = int_query(mut db, "SELECT coalesce(max(seq), 0) FROM changes", [])?
+    let have = if main == 0 { 0 } else { passages_in(words_file(path, main)) }
+    if have > 0 {
+        let m = new_maker()
+        let rows = db.query("SELECT DISTINCT doc FROM changes ORDER BY doc")?
+        let ids: Vec<i64> = []
+        for i in 0..rows.len() { ids.push(cell_int(rows, i, 0)) }
+        if add_documents(mut db, mut m, ids.view_of(), std.num.max<u64>(FEW, have / 100), on_step)? { return .Some(Draft { maker: m, small: true, main, seq }) }
+    }
+    if int_query(mut db, "SELECT count(*) FROM parts", [])? > MOST_PASSAGES { return .None }
+    let m = new_maker()
+    let rows = db.query("SELECT id FROM docs ORDER BY id")?
+    let ids: Vec<i64> = []
+    for i in 0..rows.len() { ids.push(cell_int(rows, i, 0)) }
+    if ids.len() == 0 || !add_documents(mut db, mut m, ids.view_of(), std.u64.MAX, on_step)? { return .None };
+    .Some(Draft { maker: m, small: false, main, seq })
+}
+
+/// Says in the index that the word file `id` counts from now on. `false` when another bloodscent
+/// has made a large file meanwhile, which this one doesn't fit.
+priv fn adopt_words(path: str, id: i64, small: bool, main: i64, seq: i64, checked: bool) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_writer(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    if int_query(mut db, "SELECT coalesce(max(value), 0) FROM facts WHERE name = 'words_main'", [])? != main { return false }
+    let facts: [(str, i64); 3] = if small { [("words_main", main), ("words_extra", id), ("words_seq", seq)] } else { [("words_main", id), ("words_extra", 0), ("words_seq", 0)] }
+    for f in facts { let _ = db.exec_params("INSERT OR REPLACE INTO facts(name, value) VALUES (?1, ?2)", [bsqlite.OwnedVal.text(f.0), bsqlite.OwnedVal.Int(f.1)])? }
+    if checked { put_check(mut db)? }
+    if !small { let _ = db.exec_params("DELETE FROM changes WHERE seq <= ?1", [bsqlite.OwnedVal.Int(seq)])? }
+    let _ = db.exec("COMMIT")?
+    true
+}
+
+/// Makes the word index match the index. Until it does, searches use the full-text table, so a
+/// failure here costs only speed. `on_step` returns whether to go on. Returns whether it made a new file.
+pub fn keep_words(path: str, on_step: () -> bool) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } { make_new_words(path, false, on_step)? }
+
+/// After all folders were compared with the index: notes that, and does what `keep_words` does. One
+/// change to the index instead of two.
+pub fn finish_check(path: str, on_step: () -> bool) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let made = make_new_words(path, true, on_step)?
+    if !made { note_check(path)? }
+    made
+}
+
+/// `checked`: note the check too, when a file is made.
+priv fn make_new_words(path: str, checked: bool, on_step: () -> bool) -> bool needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let Some(draft) = draft_words(path, on_step)? else { return false }
+    let Draft { maker, small, main, seq } = move draft
+    let bytes = maker.finish(small, on_step)
+    if bytes.len() == 0 { return false }
+    let id = std.sys.Clock.wall().ns
+    let file = words_file(path, id)
+    std.sys.Fs.write_atomic(file, bytes) catch { _ => return false }
+    let fits = adopt_words(path, id, small, main, seq, checked) catch { e => { std.sys.Fs.remove(file) catch { _ => {} }; fail e } }
+    if !fits { std.sys.Fs.remove(file) catch { _ => {} }; return false }
+    clean_words(path, [id, if small { main } else { id }])
+    true
+}
+
+/// Removes word files other than `keep`. One that is open somewhere on Windows goes the next time.
+pub fn clean_words(path: str, keep: [i64]) needs { std.sys.Fs } {
+    let dir = folder_of(path, on_windows())
+    let start = "${name_of(path)}.words-"
+    for e in std.sys.Fs.list(dir) catch { _ => return } {
+        let kept = !e.name.starts_with(start)
+        for id in keep { if e.name == "$start$id" { kept = true } }
+        if !kept { std.sys.Fs.remove(inside(dir, e.name, on_windows())) catch { _ => {} } }
+    }
+}

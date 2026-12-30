@@ -1,0 +1,16 @@
+.blood/
+/bloodscent
+/bloodscent.exe
+/bloodscent-window.exe
+*.db
+*.db-wal
+*.db-shm
+/HANDOFF.md
+/dev/samples/
+/dev/wine.sh
+/dev/proto-words/
+/dev/*.tar.gz
+# What bench/windows.ps1 and windows-real.ps1 write; it can have names of your files in it.
+bloodscent-windows-test.txt
+bloodscent-real-*.txt
+bloodscent-real-*.png

@@ -1,0 +1,361 @@
+/// The window: a search box, the files that match on the left, the chosen file's passages on the right.
+namespace bloodscent.window
+
+priv const LIMIT: u64 = 200
+priv const SIDE: f32 = 330.0
+priv const ROW: f32 = 58.0
+
+pub enum Msg {
+    Tick
+    Typed(str)
+    Pick(u64)
+    Step(i64)
+    Unfold(u64)
+    Open
+    Show
+    ChooseFolder
+    Clear
+    /// Scroll a pane so that this share of it is above the view.
+    Drag(Pane, f32)
+}
+
+@derive(Copy, Eq) pub enum Pane { Files, Passages }
+
+/// Where a pane is scrolled to: `most` is how far it can go, `view` its height.
+@derive(Copy) pub struct Bar { pub at: f32 = 0.0, pub most: f32 = 0.0, pub view: f32 = 0.0 }
+
+pub struct State {
+    pub query: str = ""
+    pub seq: u64 = 0
+    /// The newest answered search; older than `seq` while one is under way.
+    pub answered: u64 = 0
+    pub hits: Vec<bloodscent.Hit> = []
+    /// All matching files, also those not listed.
+    pub found: u64 = 0
+    pub complete: bool = true
+    pub problem: str = ""
+    pub chosen: u64 = 0
+    /// The chosen file with its passages, and which file and search were asked for.
+    pub shown: Option<bloodscent.Hit> = .None
+    pub asked_doc: i64 = 0
+    pub asked_seq: u64 = 0
+    /// The passage shown in full.
+    pub unfolded: Option<u64> = .None
+    pub files: u64 = 0
+    pub folders: Vec<str> = []
+    /// Whether the first check has finished, so "no folders" is known and not just early.
+    pub ready: bool = false
+    pub reading: Option<(u64, u64)> = .None
+    pub last: str = ""
+    pub trouble: str = ""
+    pub ticks: u64 = 0
+    pub left: Bar = Bar {}
+    pub right: Bar = Bar {}
+    /// Scroll positions to set before the next frame.
+    pub goto_left: Option<f32> = .None
+    pub goto_right: Option<f32> = .None
+}
+
+/// Takes in what the engine says. Returns whether the shown search should be repeated.
+pub fn hear(mut s: State, move news: bloodscent.News) -> bool {
+    match move news {
+        .Found { seq, found, problem, us: _ } => {
+            if seq > s.answered {
+                // The same file stays chosen when a search is repeated because the index changed.
+                let before = if s.chosen < s.hits.len() { s.hits[s.chosen].doc } else { -1 }
+                s.answered = seq
+                s.hits = found.hits
+                s.found = found.files
+                s.complete = found.complete
+                s.problem = problem
+                s.trouble = ""
+                s.chosen = 0
+                for i in 0..s.hits.len() { if s.hits[i].doc == before && i < 12 { s.chosen = i } }
+                if s.chosen == 0 { s.goto_left = .Some(0.0); s.goto_right = .Some(0.0); s.unfolded = .None }
+            }
+            false
+        },
+        .File { seq, hit } => { if seq == s.seq && s.chosen < s.hits.len() && s.hits[s.chosen].doc == hit.doc { s.shown = .Some(hit) }; false },
+        .Reading { done, total } => { s.reading = .Some((done, total)); s.ready = true; false },
+        .Current { files, folders, read, removed, ms } => {
+            s.files = files
+            s.folders = folders
+            s.reading = .None
+            s.ready = true
+            s.trouble = ""
+            if read > 0 { s.last = "Last read ${count(read, "file")} in ${bloodscent.duration(ms)}" }
+            read + removed > 0 && !s.query.trim().is_empty()
+        },
+        .Renewed => !s.query.trim().is_empty(),
+        // Not `ready`: which folders there are isn't known yet.
+        .Trouble { text } => { s.trouble = text; s.reading = .None; false },
+    }
+}
+
+/// The file whose passages are needed and not asked for yet.
+pub fn wanted(mut s: State) -> Option<i64> {
+    // Not while a newer search is under way: its answer may choose another file.
+    if s.chosen >= s.hits.len() || s.answered < s.seq { return .None }
+    let doc = s.hits[s.chosen].doc
+    if s.asked_doc == doc && s.asked_seq == s.answered { return .None }
+    s.asked_doc = doc
+    s.asked_seq = s.answered;
+    .Some(doc)
+}
+
+/// Chooses another file and keeps it in view.
+pub fn choose(mut s: State, at: u64) {
+    if at >= s.hits.len() { return }
+    s.chosen = at
+    s.unfolded = .None
+    s.goto_right = .Some(0.0)
+    let top = at.to_f32() * ROW
+    if top < s.left.at { s.goto_left = .Some(top) }
+    else if top + ROW > s.left.at + s.left.view { s.goto_left = .Some(top + ROW - s.left.view) }
+}
+
+priv fn count(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+pub fn status_line(s: State) -> str {
+    if !s.trouble.is_empty() { return s.trouble.clone() }
+    if s.reading is .Some(r) { return "Updating: ${r.0} of ${r.1} files" }
+    if !s.ready { return "Checking your folders" }
+    if s.folders.len() == 0 { return "No folders yet" }
+    let place = if s.folders.len() == 1 { s.folders[0].clone() } else { "${s.folders.len()} folders" }
+    let last = if s.last.is_empty() { "" } else { ". ${s.last}" };
+    "${count(s.files, "file")} in $place, up to date$last"
+}
+
+/// Files Windows would run instead of showing. These are only shown in their folder.
+priv const RUNS: str = " bat cmd com exe hta js jse lnk msc ps1 psm1 py pyw reg rb pl sh vbe vbs wsf wsh "
+
+pub fn runs_when_opened(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    let dot: Option<u64> = .None
+    for i in 0..lower.len() { if lower.byte(i) == '.' { dot = .Some(i) } }
+    let .Some(at) = dot else { return false }
+    let ext = lower[at + 1..lower.len()]
+    RUNS.contains(" $ext ")
+}
+
+/// Height of the scroll bar's thumb and its distance from the top; `.None` when all is in view.
+pub fn thumb_of(b: Bar) -> Option<(f32, f32)> {
+    if b.most < 1.0 || b.view < 40.0 { return .None }
+    let h = std.f32.max(32.0, b.view * b.view / (b.view + b.most));
+    .Some((h, std.f32.min(1.0, std.f32.max(0.0, b.at / b.most)) * (b.view - h)))
+}
+
+priv struct Look {
+    priv side: ui.Color, priv page: ui.Color, priv line: ui.Color, priv ink: ui.Color, priv soft: ui.Color
+    priv marker: ui.Color, priv action: ui.Color, priv chosen: ui.Color, priv hover: ui.Color, priv thumb: ui.Color
+}
+
+priv fn c(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+priv fn look() -> Look {
+    Look {
+        side: c(0xf2f4f6), page: c(0xffffff), line: c(0xd9dee3), ink: c(0x1a2027), soft: c(0x5a6570)
+        marker: c(0xffe27a), action: c(0x1c5d99), chosen: c(0xd3e3f3), hover: c(0xe5eaef), thumb: c(0xb3bcc5)
+    }
+}
+
+priv fn font(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(size, face), color: .Some(color) })
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let k = look()
+    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(k.side) }) }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Clear)
+        if s.hits.len() > 0 {
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .Open)
+            v.key(ui.KeyIn.Down, ui.Mods {}, .Step(1))
+            v.key(ui.KeyIn.Up, ui.Mods {}, .Step(-1))
+        }
+        search_bar(s, k, mut v)
+        rule(mut v, "r1", k)
+        if s.ready && s.folders.len() == 0 && s.reading is .None { welcome(k, mut v) } else {
+            v.row("panes", ui.Box { h: .Fill }) { mut v =>
+                files(s, k, mut v)
+                v.rect("divide", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(k.line) }) })
+                document(s, k, mut v)
+            }
+        }
+        rule(mut v, "r2", k)
+        let small = font(mut v, 12.5, ui.FACE_REGULAR, k.soft)
+        v.row("status", ui.Box { align: .Center, pad: ui.Insets.xy(16.0, 7.0) }) { mut v => v.text("now", status_line(s), small) }
+    }
+}
+
+priv fn rule(mut v: ui.View<Msg>, key: str, k: Look) {
+    v.rect(key, ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(k.line) }) })
+}
+
+priv fn search_bar(s: State, k: Look, mut v: ui.View<Msg>) {
+    let field = v.style(ui.Style {
+        bg: .Some(k.page), border: .Some(k.line), border_w: 1.0, radius: 6.0, caret_ink: .Some(k.action)
+        pad: ui.Insets.xy(12.0, 9.0), font: ui.Font.sized(16.0, ui.FACE_REGULAR)
+    })
+    v.row("top", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+        v.field("query", "Search your documents", s.query, ui.FieldSpec { h: .Fixed { pt: 40.0 }, style: field }, { move t => .Typed(t) })
+        button(mut v, "add", "Add folder", .ChooseFolder, k)
+    }
+}
+
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg, k: Look) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 7.0), radius: 6.0, color: .Some(k.action), bg: .Some(k.page), border: .Some(k.line), border_w: 1.0
+        hover_bg: .Some(k.hover), pressed_bg: .Some(k.chosen), font: ui.Font.sized(13.5, ui.FACE_MEDIUM)
+    })
+    v.button_styled(key, label, st, msg)
+}
+
+priv fn welcome(k: Look, mut v: ui.View<Msg>) {
+    let title = font(mut v, 22.0, ui.FACE_SEMIBOLD, k.ink)
+    let text = font(mut v, 14.0, ui.FACE_REGULAR, k.soft)
+    let main = v.style(ui.Style {
+        pad: ui.Insets.xy(18.0, 11.0), radius: 6.0, bg: .Some(k.action), color: .Some(k.page)
+        hover_bg: .Some(ui.Color.over_srgb(k.action, k.ink, 0.15)), font: ui.Font.sized(15.0, ui.FACE_MEDIUM)
+    })
+    v.col("welcome", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets { left: 24.0, top: 60.0, right: 24.0, bottom: 0.0 } }) { mut v =>
+        v.text("t", "Choose a folder to search", title)
+        v.text("a", "bloodscent reads the documents in it and never changes them.", text)
+        v.text("b", "The index stays on this computer and updates itself while this window is open.", text)
+        v.spacer("s", .Fill, .Fixed { pt: 8.0 })
+        v.button_styled("choose", "Choose folder", main, .ChooseFolder)
+    }
+}
+
+/// A scroll bar to click and drag, beside a scrolling pane.
+priv fn scroll_bar(mut v: ui.View<Msg>, pane: Pane, b: Bar, k: Look) {
+    let thumb = v.style(ui.Style { bg: .Some(k.thumb), radius: 4.0 })
+    v.col("bar", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fill, align: .Center }) { mut v =>
+        if thumb_of(b) is .Some(t) {
+            let (h, y) = t
+            v.on_drag({ ev => .Some(.Drag(pane, (ev.y - ev.rect.y - h / 2.0) / std.f32.max(1.0, b.view - h))) })
+            v.spacer("above", .Fixed { pt: 8.0 }, .Fixed { pt: y })
+            v.rect("thumb", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: h }, style: thumb })
+        }
+    }
+}
+
+priv fn files(s: State, k: Look, mut v: ui.View<Msg>) {
+    let soft = font(mut v, 12.5, ui.FACE_REGULAR, k.soft)
+    v.col("files", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill }) { mut v =>
+        let head = if s.query.trim().is_empty() { "" }
+            else if !s.problem.is_empty() { s.problem.clone() }
+            else if s.hits.len() == 0 { if s.answered == s.seq { "Nothing found" } else { "Searching" } }
+            else if !s.complete { "No file has every word. The closest:" }
+            else if s.found > s.hits.len() { "Best ${s.hits.len()} of ${s.found} files" } else { count(s.found, "file") }
+        if !head.is_empty() { v.row("head", ui.Box { pad: ui.Insets.xy(16.0, 8.0) }) { mut v => v.text("n", head, soft) } }
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            v.scroll("list", ui.Box { h: .Fill }) { mut v => for i in 0..s.hits.len() { file_row(i, s.hits[i], i == s.chosen, k, mut v) } }
+            scroll_bar(mut v, .Files, s.left, k)
+        }
+    }
+}
+
+priv fn file_row(i: u64, h: bloodscent.Hit, chosen: bool, k: Look, mut v: ui.View<Msg>) {
+    let row = v.style(ui.Style {
+        clip_children: true, bg: .Some(if chosen { k.chosen } else { k.side }), hover_bg: .Some(if chosen { k.chosen } else { k.hover })
+        pad: ui.Insets { left: 16.0, top: 9.0, right: 6.0, bottom: 0.0 }
+    })
+    let name = font(mut v, 14.0, ui.FACE_SEMIBOLD, k.ink)
+    let soft = font(mut v, 12.0, ui.FACE_REGULAR, k.soft)
+    let title = shorten(mut v, h.name, ui.Font.sized(14.0, ui.FACE_SEMIBOLD), SIDE - 42.0, false)
+    let matches = if h.count == 0 { "name" } else { count(h.count, "match").replace("matchs", "matches") }
+    let folder = shorten(mut v, bloodscent.folder_of(h.path, bloodscent.on_windows()), ui.Font.sized(12.0, ui.FACE_REGULAR), SIDE - 130.0, true)
+    v.col_ix(i, ui.Box { h: .Fixed { pt: ROW }, gap: 3.0, style: row }) { mut v =>
+        v.on_click(.Pick(i))
+        v.text("name", title, name)
+        v.row("more", ui.Box { gap: 8.0 }) { mut v =>
+            v.text("folder", folder, soft)
+            v.space()
+            v.text("matches", matches, soft)
+        }
+    }
+}
+
+/// `text` cut to `width`: a path loses its beginning, a name its end.
+priv fn shorten(mut v: ui.View<Msg>, text: str, f: ui.Font, width: f32, keep_end: bool) -> str {
+    let full = v.measure_text(text, f)
+    if full <= width { return text.clone() }
+    let share = (text.len().to_f32() * (width - 14.0) / full).to_u64()
+    if keep_end { "…${text[text.floor_char_boundary(text.len() - share)..text.len()]}" } else { "${text[0..text.floor_char_boundary(share)]}…" }
+}
+
+priv fn document(s: State, k: Look, mut v: ui.View<Msg>) {
+    let soft = font(mut v, 13.0, ui.FACE_REGULAR, k.soft)
+    let page = v.style(ui.Style { bg: .Some(k.page) })
+    v.col("document", ui.Box { h: .Fill, style: page }) { mut v =>
+        if s.chosen >= s.hits.len() {
+            let hint = if s.query.trim().is_empty() { "Type a word, a \"phrase\", or a filter such as type:pdf or after:2025-03" } else { "" }
+            v.col("hint", ui.Box { pad: ui.Insets.all(24.0) }) { mut v => v.text("t", hint, soft) }
+            return
+        }
+        let width = v.width() - SIDE - 1.0 - 14.0 - 48.0
+        // Until its passages arrive, the file is shown with its name alone.
+        let h = s.hits[s.chosen].clone()
+        let here = false
+        if s.shown is .Some(full) { if full.doc == h.doc { h = full.clone(); here = true } }
+        let title = font(mut v, 19.0, ui.FACE_SEMIBOLD, k.ink)
+        let name = shorten(mut v, h.name, ui.Font.sized(19.0, ui.FACE_SEMIBOLD), width - 230.0, false)
+        let path = shorten(mut v, h.path, ui.Font.sized(13.0, ui.FACE_REGULAR), width, true)
+        v.col("about", ui.Box { gap: 5.0, pad: ui.Insets { left: 24.0, top: 16.0, right: 24.0, bottom: 12.0 } }) { mut v =>
+            v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("name", name, title)
+                v.space()
+                button(mut v, "open", "Open", .Open, k)
+                button(mut v, "show", "Show in folder", .Show, k)
+            }
+            v.text("path", path, soft)
+            v.text("facts", "${std.text.upper(h.kind)}, changed ${bloodscent.day_of(h.mtime)}", soft)
+        }
+        rule(mut v, "r", k)
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            v.scroll("list", ui.Box { h: .Fill, pad: ui.Insets { left: 24.0, top: 4.0, right: 24.0, bottom: 24.0 } }) { mut v =>
+                for i in 0..h.matches.len() { passage(i, h, s, width, k, mut v) }
+                if here && h.count > h.matches.len() { v.text("rest", "The best ${h.matches.len()} of ${h.count} matching passages. Open the file to see the others.", soft) }
+            }
+            scroll_bar(mut v, .Passages, s.right, k)
+        }
+    }
+}
+
+priv fn passage(i: u64, h: bloodscent.Hit, s: State, width: f32, k: Look, mut v: ui.View<Msg>) {
+    let m = h.matches[i].clone()
+    let label = font(mut v, 12.5, ui.FACE_MEDIUM, k.action)
+    let body = ui.Font.sized(14.5, ui.FACE_REGULAR)
+    let plain = v.style(ui.Style { font: body, color: .Some(k.ink) })
+    let marked = v.style(ui.Style { bg: .Some(k.marker), radius: 2.0 })
+    let block = v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 12.0 } })
+    let place = if m.page > 0 { "Page ${m.page}" } else { "Line ${m.line}" }
+    let unfolded = s.unfolded == .Some(i)
+    let space = v.measure_text("a a", body) - v.measure_text("aa", body)
+    let paragraphs: Vec<str> = if unfolded { bloodscent.marked_paragraphs(m.text, bloodscent.typed_query(s.query).terms.view_of()) } else { [m.excerpt.clone()] }
+    let laid: Vec<Vec<Vec<Piece>>> = []
+    for q in paragraphs { laid.push(lines_of(q, width, space, 200, { t => v.measure_text(t, body) })) }
+    v.col_ix(i, ui.Box { style: block, gap: 4.0 }) { mut v =>
+        v.on_click(.Unfold(i))
+        v.row("where", ui.Box { gap: 10.0 }) { mut v =>
+            v.text("at", if m.heading.is_empty() { place } else { "$place, ${m.heading}" }, label)
+            v.space()
+            v.text("fold", if unfolded { "Less" } else { "More" }, label)
+        }
+        for q in 0..laid.len() {
+            let lines = laid[q].clone()
+            v.col_ix(q, ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: if unfolded { 6.0 } else { 0.0 } } }) { mut v =>
+                for n in 0..lines.len() {
+                    v.row_ix(n, ui.Box { h: .Fixed { pt: 22.0 }, align: .Center }) { mut v =>
+                        for p in 0..lines[n].len() {
+                            if lines[n][p].space_before { v.spacer("s$p", .Fixed { pt: space }, .Fixed { pt: 1.0 }) }
+                            if lines[n][p].marked { v.row("p$p", ui.Box { w: .Hug, style: marked }) { mut v => v.text("m", lines[n][p].text, plain) } }
+                            else { v.text("p$p", lines[n][p].text, plain) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    rule(mut v, "r$i", k)
+}

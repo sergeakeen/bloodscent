@@ -1,0 +1,429 @@
+/// PDF text extraction. Runs each page's drawing commands far enough to know which characters are
+/// painted where, then rebuilds words and lines from the positions.
+namespace bloodscent
+
+/// A PDF transformation matrix, applied to row vectors.
+@derive(Copy)
+priv struct Mat { priv a: f64, priv b: f64, priv c: f64, priv d: f64, priv e: f64, priv f: f64 }
+
+priv const IDENTITY: Mat = Mat { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+
+/// `m` first, then `n`.
+priv fn Mat.then(m: Mat, n: Mat) -> Mat {
+    Mat {
+        a: m.a * n.a + m.b * n.c,
+        b: m.a * n.b + m.b * n.d,
+        c: m.c * n.a + m.d * n.c,
+        d: m.c * n.b + m.d * n.d,
+        e: m.e * n.a + m.f * n.c + n.e,
+        f: m.e * n.b + m.f * n.d + n.f,
+    }
+}
+
+priv fn Mat.moved(m: Mat, x: f64, y: f64) -> Mat {
+    Mat { e: x * m.a + y * m.c + m.e, f: x * m.b + y * m.d + m.f, ..m }
+}
+
+@derive(Copy)
+priv struct GState {
+    priv ctm: Mat
+    priv font: Option<u64>
+    priv size: f64
+    priv char_space: f64
+    priv word_space: f64
+    priv scale: f64
+    priv leading: f64
+}
+
+@derive(Copy)
+priv enum Operand {
+    Num(f64)
+    /// Bytes of the operator's string buffer.
+    Str { start: u64, end: u64 }
+    /// Bytes of the content stream.
+    Name { start: u64, end: u64 }
+    Open
+    Close
+}
+
+/// Everything that outlives one page.
+priv struct PdfReader {
+    priv glyphs: Map<str, u32>
+    priv fonts: Vec<PdfFont>
+    priv font_by_obj: Map<u32, u64>
+    priv out: str
+    /// Where the last character ended on the page, and how tall it was.
+    priv has_last: bool
+    priv x: f64
+    priv y: f64
+    priv shown: u64
+    /// Characters painted with fonts that don't say what they spell.
+    priv unknown: u64
+    /// Commands left before giving up on the document.
+    priv budget: u64
+}
+
+priv const MAX_FORM_DEPTH: u64 = 8
+priv const MAX_OPERANDS: u64 = 65_536
+
+priv fn extract_pdf(data: [u8]) -> Extracted {
+    let doc = pdf.parse_doc(data) catch { e => return pdf_failure(data, e) }
+    let pages = pdf.collect_pages(data, mut doc) catch { e => return pdf_failure(data, e) }
+    let r = PdfReader {
+        glyphs: glyph_table(), fonts: [], font_by_obj: Map.new(), out: "",
+        has_last: false, x: 0.0, y: 0.0, shown: 0, unknown: 0, budget: 50_000_000,
+    }
+    let bad: u64 = 0
+    let first_error = ""
+    for i in 0..pages.len() {
+        if r.out.len() > MAX_TEXT || r.budget == 0 { break }
+        let page = pages[i]
+        r.has_last = false
+        read_page(data, mut doc, mut r, page) catch {
+            e => {
+                bad += 1
+                if first_error.is_empty() { first_error = "page ${i + 1}: ${pdf.format_pdf_error(e)}" }
+            },
+        }
+        // A form feed ends each page, so a match can be traced back to its page number.
+        r.out.push("\x0c")
+    }
+    let text = join_hyphens(r.out)
+    if !has_text(text) {
+        if bad > 0 { return Extracted.failed(.Damaged, first_error) }
+        if r.unknown > 0 { return Extracted.failed(.NoText, "its fonts don't say which letters they show") }
+        return Extracted.failed(.NoText, "")
+    }
+    let done = finish_text(move text, "")
+    if done.note.is_empty() && bad > 0 { done.note = "$bad of ${pages.len()} pages could not be read ($first_error)" }
+    done
+}
+
+priv fn pdf_failure(data: [u8], e: pdf.Error) -> Extracted {
+    let msg = pdf.format_pdf_error(e)
+    if e is .Unsupported { .. } && msg.contains("ncrypt") { return Extracted.failed(.Locked, "") }
+    Extracted.failed(.Damaged, msg)
+}
+
+priv fn read_page(data: [u8], mut doc: pdf.Doc, mut r: PdfReader, page: pdf.PageInfo) fails { pdf.Error } {
+    let pid = pdf.get_obj(data, mut doc, page.obj_num)?
+    let resources: Option<pdf.ObjId> = match page.inh_resources {
+        .Some(id) => .Some(pdf.resolve_obj(data, mut doc, id)?),
+        .None => .None,
+    }
+    let .Some(cid) = pdf_key(data, mut doc, pid, "Contents")? else { return }
+    let content: Vec<u8> = []
+    if pdf_stream(data, doc, cid)? is .Some(one) {
+        content = one
+    } else {
+        for id in pdf_items(data, mut doc, cid, 100_000)? {
+            if content.len() > MAX_STREAM { break }
+            if pdf_stream(data, doc, id)? is .Some(part) { content.append_copy(part); content.push('\n') }
+        }
+    }
+    run_content(data, mut doc, mut r, content.view_of(), resources, IDENTITY, 0)?
+}
+
+/// Runs one content stream: a page, or a form drawn by it.
+priv fn run_content(data: [u8], mut doc: pdf.Doc, mut r: PdfReader, s: [u8], resources: Option<pdf.ObjId>, base: Mat, depth: u64) fails { pdf.Error } {
+    let gs = GState { ctm: base, font: .None, size: 1.0, char_space: 0.0, word_space: 0.0, scale: 1.0, leading: 0.0 }
+    let saved: Vec<GState> = []
+    let ops: Vec<Operand> = []
+    let strings: Vec<u8> = []
+    let tm = IDENTITY
+    let line = IDENTITY
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if is_space(c) { i += 1; continue }
+        if ops.len() > MAX_OPERANDS { ops.clear(); strings.clear() }
+        if c == '(' {
+            let start = strings.len()
+            i = read_literal_string(s, i + 1, mut strings)
+            ops.push(.Str { start, end: strings.len() })
+            continue
+        }
+        if c == '<' {
+            if i + 1 < s.len() && s[i + 1] == '<' { i += 2; continue }
+            let start = strings.len()
+            i = read_hex_string(s, i + 1, mut strings)
+            ops.push(.Str { start, end: strings.len() })
+            continue
+        }
+        if c == '[' { ops.push(.Open); i += 1; continue }
+        if c == ']' { ops.push(.Close); i += 1; continue }
+        if c == '/' {
+            let start = i + 1
+            i = start
+            while i < s.len() && is_regular(s[i]) { i += 1 }
+            ops.push(.Name { start, end: i })
+            continue
+        }
+        if c == '%' {
+            while i < s.len() && s[i] != '\n' && s[i] != '\r' { i += 1 }
+            continue
+        }
+        if (c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' {
+            let (v, next) = read_number(s, i)
+            ops.push(.Num(v))
+            i = next
+            continue
+        }
+        if !is_regular(c) { i += 1; continue }
+
+        let start = i
+        while i < s.len() && is_regular(s[i]) { i += 1 }
+        let op = s[start..i]
+        if r.budget == 0 || r.out.len() > MAX_TEXT { return }
+        r.budget -= 1
+
+        if std.bytes.eq(op, "Tj") {
+            show_last(mut r, gs, mut tm, ops, strings.view_of())
+        } else if std.bytes.eq(op, "TJ") {
+            for k in 0..ops.len() {
+                match ops[k] {
+                    .Str { start: from, end: to } => show_text(mut r, gs, mut tm, strings.view_of()[from..to]),
+                    .Num(v) => { tm = tm.moved(0.0 - v / 1000.0 * gs.size * gs.scale, 0.0) },
+                    _ => {},
+                }
+            }
+        } else if std.bytes.eq(op, "Td") {
+            line = line.moved(arg(ops, 1), arg(ops, 0))
+            tm = line
+        } else if std.bytes.eq(op, "TD") {
+            gs.leading = 0.0 - arg(ops, 0)
+            line = line.moved(arg(ops, 1), arg(ops, 0))
+            tm = line
+        } else if std.bytes.eq(op, "Tm") {
+            line = matrix_arg(ops)
+            tm = line
+        } else if std.bytes.eq(op, "T*") {
+            line = line.moved(0.0, 0.0 - gs.leading)
+            tm = line
+        } else if std.bytes.eq(op, "'") || std.bytes.eq(op, "\"") {
+            if std.bytes.eq(op, "\"") { gs.word_space = arg(ops, 2); gs.char_space = arg(ops, 1) }
+            line = line.moved(0.0, 0.0 - gs.leading)
+            tm = line
+            show_last(mut r, gs, mut tm, ops, strings.view_of())
+        } else if std.bytes.eq(op, "BT") {
+            tm = IDENTITY
+            line = IDENTITY
+        } else if std.bytes.eq(op, "Tf") {
+            gs.size = arg(ops, 0)
+            gs.font = find_font(data, mut doc, mut r, resources, last_name(ops, s))?
+        } else if std.bytes.eq(op, "TL") {
+            gs.leading = arg(ops, 0)
+        } else if std.bytes.eq(op, "Tc") {
+            gs.char_space = arg(ops, 0)
+        } else if std.bytes.eq(op, "Tw") {
+            gs.word_space = arg(ops, 0)
+        } else if std.bytes.eq(op, "Tz") {
+            gs.scale = arg(ops, 0) / 100.0
+        } else if std.bytes.eq(op, "q") {
+            if saved.len() < 1024 { saved.push(gs) }
+        } else if std.bytes.eq(op, "Q") {
+            if saved.try_pop() is .Some(old) { gs = old }
+        } else if std.bytes.eq(op, "cm") {
+            gs.ctm = matrix_arg(ops).then(gs.ctm)
+        } else if std.bytes.eq(op, "Do") {
+            if depth < MAX_FORM_DEPTH { draw_form(data, mut doc, mut r, resources, last_name(ops, s), gs.ctm, depth)? }
+        } else if std.bytes.eq(op, "ID") {
+            i = skip_inline_image(s, i)
+        }
+        ops.clear()
+        strings.clear()
+    }
+}
+
+/// The number `back` places from the end of the operands, or zero.
+priv fn arg(ops: Vec<Operand>, back: u64) -> f64 {
+    if back >= ops.len() { return 0.0 }
+    match ops[ops.len() - 1 - back] { .Num(v) => v, _ => 0.0 }
+}
+
+priv fn matrix_arg(ops: Vec<Operand>) -> Mat {
+    Mat { a: arg(ops, 5), b: arg(ops, 4), c: arg(ops, 3), d: arg(ops, 2), e: arg(ops, 1), f: arg(ops, 0) }
+}
+
+priv fn last_name(ops: Vec<Operand>, s: [u8]) -> str {
+    for k in 0..ops.len() {
+        if ops[ops.len() - 1 - k] is .Name { start, end } { return std.text.from_utf8_lossy(s[start..end]) }
+    }
+    ""
+}
+
+priv fn show_last(mut r: PdfReader, gs: GState, mut tm: Mat, ops: Vec<Operand>, strings: [u8]) {
+    if ops.len() == 0 { return }
+    if ops[ops.len() - 1] is .Str { start, end } { show_text(mut r, gs, mut tm, strings[start..end]) }
+}
+
+priv fn show_text(mut r: PdfReader, gs: GState, mut tm: Mat, codes: [u8]) {
+    let .Some(fi) = gs.font else { return }
+    let step: u64 = if r.fonts[fi].two_byte { 2 } else { 1 }
+    let i: u64 = 0
+    while i + step <= codes.len() {
+        let code: u32 = if step == 2 { (codes[i].to_u32() << 8) | codes[i + 1].to_u32() } else { codes[i].to_u32() }
+        i += step
+        let text = font_text(r.fonts[fi], code)
+        let width = font_width(r.fonts[fi], code) / 1000.0 * gs.size
+        r.shown += 1
+        if text.is_empty() { r.unknown += 1 } else { place_text(mut r, gs, tm, text) }
+        let advance = width + gs.char_space + (if step == 1 && code == 32 { gs.word_space } else { 0.0 })
+        tm = tm.moved(advance * gs.scale, 0.0)
+        if !text.is_empty() {
+            let at = tm.then(gs.ctm)
+            r.x = at.e
+            r.y = at.f
+            r.has_last = true
+        }
+    }
+}
+
+/// Appends `text`, first adding the space or line break its position implies.
+priv fn place_text(mut r: PdfReader, gs: GState, tm: Mat, text: str) {
+    let at = tm.then(gs.ctm)
+    if r.has_last && r.out.len() > 0 {
+        let run = std.f64.sqrt(at.a * at.a + at.b * at.b)
+        let rise = std.f64.sqrt(at.c * at.c + at.d * at.d)
+        let em = std.f64.abs(gs.size) * rise
+        if run > 0.0 && em > 0.0 {
+            let ux = at.a / run
+            let uy = at.b / run
+            let dx = at.e - r.x
+            let dy = at.f - r.y
+            let along = dx * ux + dy * uy
+            let across = std.f64.abs(dy * ux - dx * uy)
+            let prev = r.out.byte(r.out.len() - 1)
+            if across > em * 0.6 || along < 0.0 - em * 1.5 {
+                if prev != '\n' { r.out.push("\n") }
+            } else if along > em * 0.15 && prev != ' ' && prev != '\n' && text != " " {
+                r.out.push(" ")
+            }
+        }
+    }
+    r.out.push(text)
+}
+
+priv fn find_font(data: [u8], mut doc: pdf.Doc, mut r: PdfReader, resources: Option<pdf.ObjId>, name: str) -> Option<u64> fails { pdf.Error } {
+    let .Some(res) = resources else { return .None }
+    let .Some(table) = pdf_key(data, mut doc, res, "Font")? else { return .None }
+    let .Some(raw) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), table, name) else { return .None }
+    let obj: Option<u32> = match pdf.arena_get(doc.arena, raw) { .Ref { num, .. } => .Some(num), _ => .None }
+    if obj is .Some(num) { if r.font_by_obj.get_cloned(num) is .Some(known) { return .Some(known) } }
+    if r.fonts.len() >= 10_000 { return .None }
+    let id = pdf.resolve_obj(data, mut doc, raw)?
+    let font = load_font(data, mut doc, r.glyphs, id)?
+    r.fonts.push(font)
+    let index = r.fonts.len() - 1
+    if obj is .Some(num) { r.font_by_obj.insert(num, index) }
+    .Some(index)
+}
+
+/// Runs a form XObject, which is how many programs draw headers, stamps and whole pages.
+priv fn draw_form(data: [u8], mut doc: pdf.Doc, mut r: PdfReader, resources: Option<pdf.ObjId>, name: str, ctm: Mat, depth: u64) fails { pdf.Error } {
+    let .Some(res) = resources else { return }
+    let .Some(table) = pdf_key(data, mut doc, res, "XObject")? else { return }
+    let .Some(id) = pdf_key(data, mut doc, table, name)? else { return }
+    if pdf_name_key(data, mut doc, id, "Subtype")? != "Form" { return }
+    let place = ctm
+    if pdf_key(data, mut doc, id, "Matrix")? is .Some(mid) {
+        let m = pdf_items(data, mut doc, mid, 6)?
+        if m.len() == 6 {
+            let v: Vec<f64> = []
+            for k in 0..6 { v.push(pdf_num(data, doc, m[k]) ?? 0.0) }
+            place = (Mat { a: v[0], b: v[1], c: v[2], d: v[3], e: v[4], f: v[5] }).then(ctm)
+        }
+    }
+    let own = pdf_key(data, mut doc, id, "Resources")?
+    let .Some(body) = pdf_stream(data, doc, id)? else { return }
+    run_content(data, mut doc, mut r, body.view_of(), if own is .Some(_) { own } else { resources }, place, depth + 1)?
+}
+
+// ---- Content stream syntax ----------------------------------------------------------
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' || b == 0 || b == 12 }
+
+priv fn is_regular(b: u8) -> bool {
+    !is_space(b) && b != '(' && b != ')' && b != '<' && b != '>' && b != '[' && b != ']' && b != '{' && b != '}' && b != '/' && b != '%'
+}
+
+/// Reads a PDF number at `at`; returns it and the place after it.
+priv fn read_number(s: [u8], at: u64) -> (f64, u64) {
+    let i = at
+    let negative = false
+    while i < s.len() && (s[i] == '-' || s[i] == '+') {
+        if s[i] == '-' { negative = true }
+        i += 1
+    }
+    let v: f64 = 0.0
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' { v = v * 10.0 + (s[i] - '0').to_f64(); i += 1 }
+    if i < s.len() && s[i] == '.' {
+        i += 1
+        let place: f64 = 0.1
+        while i < s.len() && s[i] >= '0' && s[i] <= '9' { v += (s[i] - '0').to_f64() * place; place = place / 10.0; i += 1 }
+    }
+    (if negative { 0.0 - v } else { v }, if i == at { at + 1 } else { i })
+}
+
+/// Reads a `(...)` string body from `at`; returns the place after its closing parenthesis.
+priv fn read_literal_string(s: [u8], at: u64, mut out: Vec<u8>) -> u64 {
+    let i = at
+    let depth: u64 = 1
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        if c == '(' { depth += 1 }
+        else if c == ')' { depth -= 1; if depth == 0 { return i } }
+        else if c == '\\' && i < s.len() {
+            let e = s[i]
+            i += 1
+            match e {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'b' => out.push(8),
+                'f' => out.push(12),
+                '\n' => {},
+                '\r' => { if i < s.len() && s[i] == '\n' { i += 1 } },
+                _ => {
+                    if e >= '0' && e <= '7' {
+                        let v = (e - '0').to_u32()
+                        let n: u64 = 1
+                        while n < 3 && i < s.len() && s[i] >= '0' && s[i] <= '7' { v = v * 8 + (s[i] - '0').to_u32(); i += 1; n += 1 }
+                        out.push((v & 0xFF).to_u8())
+                    } else { out.push(e) }
+                },
+            }
+            continue
+        }
+        out.push(c)
+    }
+    i
+}
+
+/// Skips inline image data, which ends at `EI` between white space.
+priv fn skip_inline_image(s: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i + 1 < s.len() {
+        if s[i] == 'E' && s[i + 1] == 'I' && is_space(s[i - 1]) && (i + 2 >= s.len() || is_space(s[i + 2])) { return i + 2 }
+        i += 1
+    }
+    s.len()
+}
+
+/// Joins words split across lines ("exam-", "ple"), so the whole word can be found.
+priv fn join_hyphens(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '-' && i > 0 && i + 2 < n && s.byte(i + 1) == '\n' && is_letter(s.byte(i - 1)) {
+            let next = s.byte(i + 2)
+            if next >= 'a' && next <= 'z' { i += 2; continue }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

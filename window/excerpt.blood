@@ -1,0 +1,49 @@
+/// Breaks an excerpt into lines, keeping track of which words matched.
+namespace bloodscent.window
+
+/// A stretch of one line that is drawn the same way.
+@derive(Eq, Show)
+pub struct Piece { pub text: str, pub marked: bool, pub space_before: bool }
+
+/// The words of `excerpt`, cut where a match begins or ends.
+pub fn pieces_of(excerpt: str) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let cur = ""
+    let marked = false
+    let space = false
+    for c in excerpt.chars() {
+        let on = c == '\u{1}'
+        let off = c == '\u{2}'
+        if on || off || c == ' ' {
+            if !cur.is_empty() { out.push(Piece { text: std.mem.take(mut cur), marked, space_before: space }); space = false }
+            if c == ' ' { space = true } else { marked = on }
+        } else { cur.push_char(c) }
+    }
+    if !cur.is_empty() { out.push(Piece { text: cur, marked, space_before: space }) }
+    out
+}
+
+/// Fills at most `max_lines` lines of `width`, joining unmarked neighbours. `measure` gives a text's width.
+pub fn lines_of(excerpt: str, width: f32, space: f32, max_lines: u64, measure: |str| -> f32) -> Vec<Vec<Piece>> {
+    let lines: Vec<Vec<Piece>> = []
+    let line: Vec<Piece> = []
+    let used: f32 = 0.0
+    for p in pieces_of(excerpt) {
+        let w = measure(p.text)
+        let gap = if p.space_before && line.len() > 0 { space } else { 0.0 }
+        // Text without a space before it, such as the comma after a match, stays with its word.
+        if line.len() > 0 && p.space_before && used + gap + w > width {
+            lines.push(std.mem.take(mut line))
+            used = 0.0
+            if lines.len() == max_lines { return lines }
+        }
+        used += gap + w
+        let n = line.len()
+        if n > 0 && !line[n - 1].marked && !p.marked {
+            if p.space_before { line[n - 1].text.push(" ") }
+            line[n - 1].text.push(p.text)
+        } else { line.push(Piece { text: p.text.clone(), marked: p.marked, space_before: p.space_before && n > 0 }) }
+    }
+    if line.len() > 0 { lines.push(line) }
+    lines
+}

@@ -1,0 +1,302 @@
+namespace bloodscent
+
+priv fn decode_map(src: str) -> Map<u32, str> {
+    let m: Map<u32, str> = Map.new()
+    parse_to_unicode(src, mut m)
+    m
+}
+
+test "file kinds follow the extension" {
+    assert kind_of("Report.PDF") == .Some(.Pdf)
+    assert kind_of("a.b.docx") == .Some(.Docx)
+    assert kind_of("notes.md") == .Some(.Text)
+    assert kind_of("README") == .Some(.Text)
+    assert kind_of("photo.jpg") == .None
+    assert kind_of("trailing.") == .None
+}
+
+test "plain text accepts UTF-8, UTF-16 and Windows-1252, and refuses binary" {
+    assert extract_plain("caf\u{e9}").text == "caf\u{e9}"
+    assert extract_plain([0x63, 0x61, 0x66, 0xE9]).text == "caf\u{e9}"
+    assert extract_plain([0xFF, 0xFE, 0x68, 0, 0x69, 0]).text == "hi"
+    assert extract_plain([0xFE, 0xFF, 0xD8, 0x3D, 0xDE, 0x00]).text == "\u{1F600}"
+    assert extract_plain([0x7F, 0x45, 0, 1]).state == .Binary
+    assert extract_plain(" \n").state == .NoText
+}
+
+test "the Mac Roman table lines up at both ends" {
+    let m = base_encoding(.MacRoman)
+    assert m[0x80] == 0xC4 && m[0xA5] == 0x2022 && m[0xD5] == 0x2019 && m[0xDE] == 0xFB01 && m[0xFF] == 0x2C7
+    let s = base_encoding(.Standard)
+    assert s[0x27] == 0x2019 && s[0xAE] == 0xFB01 && s[0x41] == 0x41
+}
+
+test "glyph names cover ligatures, accents, uniXXXX and Cyrillic" {
+    let t = glyph_table()
+    assert glyph_code(t, "A") == 0x41 && glyph_code(t, "eacute") == 0xE9 && glyph_code(t, "fi") == 0xFB01
+    assert glyph_code(t, "uni0416") == 0x416 && glyph_code(t, "u1F600") == 0x1F600
+    assert glyph_code(t, "afii10017") == 0x410 && glyph_code(t, "afii10097") == 0x44F && glyph_code(t, "afii10071") == 0x451
+    assert glyph_code(t, "one.oldstyle") == 0x31 && glyph_code(t, "g23") == 0 && glyph_code(t, ".notdef") == 0
+}
+
+test "ToUnicode reads characters, ranges, arrays and surrogate pairs" {
+    let m = decode_map("2 beginbfchar <01> <0041> <02> <00660069> endbfchar 2 beginbfrange <10> <12> <0061> <20> <21> [<0058> <D83DDE00>] endbfrange")
+    assert m.get_cloned(1) == .Some("A") && m.get_cloned(2) == .Some("fi")
+    assert m.get_cloned(0x12) == .Some("c")
+    assert m.get_cloned(0x20) == .Some("X") && m.get_cloned(0x21) == .Some("\u{1F600}")
+}
+
+test "PDF numbers and strings" {
+    let (a, n) = read_number("-12.5 ", 0)
+    assert a == -12.5 && n == 5
+    let out: Vec<u8> = []
+    let end = read_literal_string("a\\(b(c)\\101\\\nz) Tj", 0, mut out)
+    assert std.text.from_utf8_lossy(out.view_of()) == "a(b(c)Az"
+    assert end == 15
+}
+
+test "words split by a hyphen at a line end are joined" {
+    assert join_hyphens("exam-\nple") == "example"
+    assert join_hyphens("a - b\n-c X-\nRay") == "a - b\n-c X-\nRay"
+}
+
+test "Word text keeps paragraphs and skips deleted text and fallbacks" {
+    let out = ""
+    push_word_xml("<w:document xmlns:w=\"w\" xmlns:mc=\"m\"><w:p><w:r><w:t>Tom &amp; </w:t><w:t>Jerry</w:t><w:tab/><w:t>x</w:t></w:r></w:p><w:del><w:delText>gone</w:delText></w:del><mc:Fallback><w:p><w:t>twice</w:t></w:p></mc:Fallback></w:document>", mut out)?
+    assert out == "Tom & Jerry\tx\n"
+}
+
+test "damaged documents are reported, not fatal" {
+    assert extract_docx("not a zip").state == .Damaged
+    assert extract_docx([0xD0, 0xCF, 0x11, 0xE0, 0]).state == .Locked
+    assert extract_pdf("%PDF-1.4 nothing").state == .Damaged
+}
+
+priv fn shown(q: Query) -> str {
+    let out = ""
+    for t in q.terms { out.push("${match_expression(t)} ") }
+    for t in q.without { out.push("not ${match_expression(t)} ") }
+    out.trim().clone()
+}
+
+test "queries: words, phrases, prefixes, exclusions and stray punctuation" {
+    assert shown(parse_query("annual \"net profit\" inv* & \"")) == "\"annual\" \"net profit\" \"inv\"*"
+    assert parse_query("  -- \"\" ").is_empty()
+    assert shown(parse_query("rent -draft -\"old copy\" café")) == "\"rent\" \"café\" not \"draft\" not \"old copy\""
+}
+
+test "queries: filters" {
+    let q = parse_query("type:pdf,docx in:\"My Files\" after:2025-03 before:2026 rent")
+    assert q.kinds.len() == 2 && q.inside[0] == "my files" && shown(q) == "\"rent\""
+    assert q.after == .Some(1_740_787_200_000_000_000) && q.before == .Some(1_767_225_600_000_000_000)
+    assert day_of(1_740_787_200_000_000_000) == "2025-03-01" && day_of(951_782_400_000_000_000) == "2000-02-29"
+    assert !parse_query("after:soon x").problem.is_empty() && shown(parse_query("https://a.b/c")) != ""
+}
+
+test "common words are looked for only when there is nothing else" {
+    let t = telling(parse_query("how are disputes settled at thistlewood").terms)
+    assert t.len() == 3 && t[0].text == "disputes"
+    assert telling(parse_query("the who").terms).len() == 2 && telling(parse_query("\"to be\" plan").terms).len() == 2
+}
+
+test "Russian words find their other endings" {
+    for w in ["договор", "договора", "Договоры", "договорами", "договоров"] { assert russian_stem(w) == .Some("договор") }
+    assert russian_stem("счёта") == .Some("счет") && russian_stem("счет") == .Some("счет")
+    assert russian_stem("дом") == .None && russian_stem("rent") == .None
+    let (e, _) = excerpt_of("Копия Договоров аренды", parse_query("договор").terms.view_of())
+    assert e == "Копия \x01Договоров\x02 аренды"
+}
+
+test "typed searches also find longer words, but keep quoted phrases exact" {
+    assert shown(typed_query("rent agree")) == "\"rent\" \"agree\"*"
+    assert shown(typed_query("\"net profit\"")) == "\"net profit\"" && shown(typed_query("a")) == "\"a\""
+    assert shown(typed_query("rent type:pdf")) == "\"rent\""
+}
+
+test "excerpts mark matches and whole phrases, and drop control characters" {
+    let (e, at) = excerpt_of("Second page.\nThe \x1b[0m Invoices are here", parse_query("invoice").terms.view_of())
+    assert e.contains("\x01Invoices\x02") && !e.contains("\x1b") && at > 12
+    let (p, _) = excerpt_of("requests in range. Range requests", parse_query("\"range requests\"").terms.view_of())
+    assert p == "requests in range. \x01Range requests\x02"
+    let long = "договор"
+    for _i in 0..60 { long.push(" слово") }
+    let (cut, _) = excerpt_of(long, parse_query("договор").terms.view_of())
+    assert cut.starts_with("\x01договор\x02 слово") && cut.ends_with(" слово")
+}
+
+test "passages follow pages, headings and paragraphs, and join up to the whole text" {
+    let pages = split_passages("one\x0ctwo\n\x0c\x0cfour", true, false)
+    assert pages.len() == 4 && pages[1].page == 2 && pages[3].page == 4
+    let md = "intro\n\n# First\ntext\n```\n# not a heading\n```\n## Second\nmore"
+    let parts = split_passages(md, false, true)
+    assert parts.len() == 3 && parts[1].heading == "First" && parts[1].line == 3 && parts[2].heading == "Second" && parts[2].line == 8
+    let long = ""
+    for i in 0..400 { long.push("слово номер $i\n"); if i % 9 == 0 { long.push("\n") } }
+    let cut = split_passages(long, false, false)
+    let joined = ""
+    for p in cut { joined.push(long[p.start..p.end]); assert (p.end - p.start) < 6000 }
+    assert joined == long && cut.len() > 3 && cut[0].page == 0
+    assert split_passages("", true, false).len() == 0
+}
+
+test "worker frames survive a crash part-way through a batch" {
+    let b = std.bytes.Bytes.new()
+    push_frame(mut b, Extracted { state: .Ok, text: "one", note: "n" })
+    push_frame(mut b, Extracted { state: .NoText, text: "", note: "" })
+    let whole = b.len()
+    push_frame(mut b, Extracted { state: .Ok, text: "cut short", note: "" })
+    let f = parse_frames(b.view_of()[0..b.len() - 3], 9)
+    assert f.len() == 2 && f[0].text == "one" && f[0].note == "n" && f[1].state == .NoText
+    assert parse_frames(b.view_of()[0..whole], 1).len() == 1
+}
+
+test "a folder contains its files but not its neighbours" {
+    assert is_under("/a/b/c.txt", "/a/b") && is_under("/a/b", "/a/b") && is_under("/x", "/")
+    assert !is_under("/a/bc/d.txt", "/a/b")
+}
+
+test "folders and joins on both systems" {
+    assert folder_of("a.db", false) == "." && folder_of("/a.db", false) == "/" && folder_of("/x/y/a.db", false) == "/x/y"
+    assert folder_of("C:\\x\\a.db", true) == "C:\\x" && folder_of("C:\\a.db", true) == "C:\\" && folder_of("x/a.db", true) == "x"
+    assert folder_of("odd\\name.db", false) == "."
+    assert inside("C:\\", "a", true) == "C:\\a" && inside("C:\\x", "a", true) == "C:\\x\\a" && inside("/x", "a", false) == "/x/a"
+}
+
+test "durations read naturally" {
+    assert duration(0) == "0 ms" && duration(999) == "999 ms" && duration(1000) == "1.0 s" && duration(39_460) == "39.4 s"
+    assert duration(60_000) == "1 min 0 s" && duration(125_900) == "2 min 5 s" && duration(3_840_000) == "1 h 4 min"
+}
+
+test "slow folders are checked less often" {
+    assert pause_after(0) == 3000 && pause_after(200) == 4000 && pause_after(60_000) == 300_000
+}
+
+/// The numbers of the lines that match, or what is wrong with the pattern.
+priv fn lines_with(pattern: str, flags: str, text: str) -> str {
+    let p = compile_pattern(pattern, flags) catch { Usage { problem } => return problem }
+    let (hits, count) = matching_lines(p, text, 3)
+    let out = "$count:"
+    for h in hits { out.push(" ${h.line}") }
+    out
+}
+
+test "grep finds lines, with anchors, flags and page breaks" {
+    let text = "Alpha 12\r\n\n  beta (a.b)\x0cBETA 7\nalphabet\n"
+    assert lines_with("\\d+$", "", text) == "2: 1 3"
+    assert lines_with("^beta", "i", text) == "1: 3" && lines_with("beta", "", text) == "1: 3" && lines_with("beta", "i", text) == "2: 3 3"
+    assert lines_with("alpha", "iw", text) == "1: 1" && lines_with("(a.b)", "F", text) == "1: 3" && lines_with("(a.b)", "", text) == "1: 3"
+    assert lines_with("a.b)", "F", "a.b) axb)") == "1: 1" && lines_with("ДОГОВОР", "i", "x\nдоговора") == "1: 2"
+    assert lines_with("e", "", "e\ne\ne\ne\ne") == "5: 1 2 3" && lines_with("7.*alpha", "", text) == "0:"
+    assert lines_with("x*", "", "a\n\n \nb") == "2: 1 4" && lines_with("(", "", text).starts_with("can't use this pattern")
+}
+
+test "grep marks every match and cuts long lines around the first" {
+    let p = compile_pattern("n[0-9]", "") catch { _ => { assert false; return } }
+    let (short, _) = matching_lines(p, "x\nn1 and\tn2", 9)
+    assert shown_line(p, "x\nn1 and\tn2", short[0]) == "\x01n1\x02 and \x01n2\x02"
+    let long = ""
+    for _i in 0..100 { long.push("слово ") }
+    let text = "${long}n5 $long"
+    let (hits, _) = matching_lines(p, text, 9)
+    let line = shown_line(p, text, hits[0])
+    assert line.starts_with("...") && line.ends_with("...") && line.contains("\x01n5\x02") && line.len() < 450
+}
+
+test "only filters follow a grep pattern" {
+    let q = only_filters("type:pdf in:bills") catch { _ => { assert false; return } }
+    assert q.kinds.len() == 1 && q.inside.len() == 1
+    for bad in ["two words", "-draft", "after:soon"] { assert (try only_filters(bad)) is .Err(_) }
+}
+
+test "a change holds the index longer where opening it is slow, but not too long" {
+    assert hold_after(20_000_000) == 700_000_000 && hold_after(200_000_000) == 1_600_000_000 && hold_after(3_000_000_000) == 4_000_000_000
+}
+
+test "a folder has one spelling" {
+    for p in ["d:", "D:", "d:\\", "D:/", "D:\\"] { assert one_spelling(p, true) == "D:\\" }
+    assert one_spelling("c:/Users/Ann/", true) == "C:\\Users\\Ann" && one_spelling("\\\\nas\\docs\\", true) == "\\\\nas\\docs"
+    assert one_spelling("/home/d:", false) == "/home/d:"
+}
+
+priv fn split_words(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let w: Vec<u8> = []
+    while next_word(s, mut i, mut w) { stem_of(mut w); out.push(std.text.from_utf8_lossy(w.view_of())); out.push(" ") }
+    out
+}
+
+test "words are split, simplified and stemmed as in the full-text table" {
+    assert split_words("The Café's running-shoes, №7!") == "the cafe s run shoe 7 "
+    assert split_words("Счёт ДОГОВОРЫ") == "счёт договоры "
+    assert split_words(" --- ") == ""
+}
+
+/// Document `d` of the made-up ones: a name and one or two passages.
+priv fn made_up(d: u64) -> Vec<str> {
+    let list = ["file $d", "apple ${if d % 3 == 0 { "pear pear " } else { "" }}${if d % 7 == 0 { "plum" } else { "fig" }} word$d"]
+    if d % 5 == 0 { list.push("apple apple tart ${if d % 2 == 0 { "plum" } else { "pear" }}") }
+    list
+}
+
+priv fn words_with(ids: [u64], quick: bool) -> Vec<u8> {
+    let m = new_maker()
+    for d in ids {
+        m.document(d.to_i64())
+        let list = made_up(d)
+        m.passage(list[0], "")
+        for i in 1..list.len() { m.passage("", list[i]) }
+    }
+    m.finish(quick, { || true })
+}
+
+/// Every answer as text: documents, their scores, how many files, whether complete.
+priv fn answers(mut w: Words) -> str {
+    let out = ""
+    for q in ["apple", "pear", "plum pear", "app*", "tart plum", "word35", "word35 word36", "p* tart", "file"] {
+        for whole in [false, true] {
+            let Some(x) = w.find(parse_query(q).terms.view_of(), [], 12, whole) else { return "$q has no answer" }
+            out.push("$q ${x.1} ${x.2}:")
+            for c in x.0 { out.push(" ${c.doc}"); if whole { for s in c.spots { out.push("/${s.row & 65_535}") } } else if c.count > 1 { out.push("x${c.count}") } }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+test "common words, a second file and changed documents don't change the answers" {
+    let all: Vec<u64> = []
+    let most: Vec<u64> = []
+    let some: Vec<u64> = []
+    for d in 1..700u64 { all.push(d); if d % 90 == 0 { some.push(d) } else { most.push(d) } }
+    let plain = make_words(std.ReadMap.from_vec(words_with(all.view_of(), true)), std.ReadMap.empty(), [], (1, 0, 0))
+    let whole = make_words(std.ReadMap.from_vec(words_with(all.view_of(), false)), std.ReadMap.empty(), [], (1, 0, 0))
+    // Documents that are new, and documents that the large file has too, as they were before.
+    let added = make_words(std.ReadMap.from_vec(words_with(most.view_of(), false)), std.ReadMap.from_vec(words_with(some.view_of(), true)), [], (1, 2, 3))
+    let ids: Vec<u32> = []
+    for d in some { ids.push(d.to_u32()) }
+    let changed = make_words(std.ReadMap.from_vec(words_with(all.view_of(), false)), std.ReadMap.from_vec(words_with(some.view_of(), true)), ids, (1, 2, 3))
+    assert plain.ready && whole.ready && added.ready && changed.ready
+    let want = answers(mut plain)
+    assert want.contains("word35 1 true: 35\n") && want.contains("word35 word36 2 false: 35 36\n")
+    assert answers(mut whole) == want
+    assert answers(mut added) == want
+    assert answers(mut changed) == want
+    Words.close(move plain); Words.close(move whole); Words.close(move added); Words.close(move changed)
+}
+
+test "a word file that is not whole is not used" {
+    let bytes = words_with([1, 2, 3], false)
+    assert side_of(bytes.view_of()) is .Some(_)
+    assert side_of(bytes.view_of()[0..bytes.len() - 1]) is .None && side_of(bytes.view_of()[0..50]) is .None && side_of([]) is .None
+    bytes[0] = 0
+    assert side_of(bytes.view_of()) is .None
+    assert phrase_has_no_answer()
+}
+
+priv fn phrase_has_no_answer() -> bool {
+    let w = make_words(std.ReadMap.from_vec(words_with([1, 2, 3], false)), std.ReadMap.empty(), [], (1, 0, 0))
+    let none = w.find(parse_query("\"apple fig\"").terms.view_of(), [], 5, false) is .None
+    Words.close(move w)
+    none
+}

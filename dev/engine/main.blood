@@ -1,0 +1,122 @@
+/// `engine DB BLOODSCENT COMMAND...`, one line of output per command:
+///   add:FOLDER  find:QUERY  look:QUERY (the best file)  write:FILE=TEXT  remove:FILE
+///   until:QUERY=N  repeats the search whenever the engine says so, until it finds N files
+///   queries:FILE   each line up to a tab: first time, then the best of five, in microseconds
+///   limit:N        files per search, 200 as in the window
+///   wait:MS
+///   memory         of this process, now and at most
+namespace bloodscent.engine
+
+priv struct Ears { priv seq: u64, priv limit: u64 }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let argv = std.os.args()
+        if argv.len() < 3 { return 2 }
+        let asks: std.sync.Channel<bloodscent.Ask> = std.sync.Channel.new(0)
+        let news: std.sync.Channel<bloodscent.News> = std.sync.Channel.new(0)
+        let code: u8 = scope {
+            let engine = fork { bloodscent.run_engine(argv[0], argv[1], asks, news) }
+            let ears = Ears { seq: 0, limit: 200 }
+            for i in 2..argv.len() { obey(argv[i], mut ears, asks, news) }
+            std.sync.Channel.close(asks)
+            std.tasks.Task.join_ok(move engine)
+            0
+        }
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move news)
+        code
+    }
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$s\n") catch { _ => {} } }
+
+/// The answer to a search: the files found, the first of them, its time in the engine and until it was here.
+priv fn find(mut e: Ears, text: str, asks: std.sync.Channel<bloodscent.Ask>, news: std.sync.Channel<bloodscent.News>) -> (u64, Vec<i64>, u64, u64) needs { std.sys.Stdio } {
+    e.seq += 1
+    let t0 = std.perf.now_ns()
+    let _ = asks.try_send(.Find { seq: e.seq, text: text.clone(), limit: e.limit })
+    loop {
+        match news.recv_timeout(5_000_000_000) {
+            .Ok(.Found { seq, found, us, .. }) => {
+                if seq != e.seq { continue }
+                let ids: Vec<i64> = []
+                for h in found.hits { ids.push(h.doc) }
+                return (found.files, ids, us, (std.perf.now_ns() - t0) / 1000)
+            },
+            .Ok(.Trouble { text: t }) => say("trouble: $t"),
+            .Ok(_) => {},
+            .Err(_) => { say("NO ANSWER to $text"); return (0, [], 0, 0) },
+        }
+    }
+}
+
+priv fn obey(line: str, mut e: Ears, asks: std.sync.Channel<bloodscent.Ask>, news: std.sync.Channel<bloodscent.News>) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let cut: u64 = 0
+    while cut < line.len() && line.byte(cut) != ':' { cut += 1 }
+    let rest = if cut < line.len() { line[cut + 1..line.len()].clone() } else { "" }
+    let eq = rest.len()
+    for i in 0..rest.len() { if rest.byte(i) == '=' { eq = i } }
+    let left = rest[0..eq].clone()
+    let right = if eq < rest.len() { rest[eq + 1..rest.len()].clone() } else { "" }
+    match line[0..cut] {
+        "add" => { let _ = asks.try_send(.Add { folder: rest }) },
+        "write" => {
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(right)
+            std.sys.Fs.write_atomic(left, bytes) catch { _ => say("can't write $left") } },
+        "remove" => { std.sys.Fs.remove(rest) catch { _ => say("can't remove $rest") } },
+        "find" => { let r = find(mut e, rest, asks, news); say("find $rest: ${r.0} files, ${r.2} us, ${r.3} us with both threads") },
+        "look" => {
+            let r = find(mut e, rest, asks, news)
+            if r.1.len() == 0 { say("look $rest: nothing found"); return }
+            let t0 = std.perf.now_ns()
+            let _ = asks.try_send(.Look { seq: e.seq, text: rest.clone(), doc: r.1[0] })
+            loop {
+                match news.recv_timeout(5_000_000_000) {
+                    .Ok(.File { hit, .. }) => { say("look $rest: ${hit.path}, ${hit.matches.len()} of ${hit.count} passages, ${(std.perf.now_ns() - t0) / 1000} us"); return },
+                    .Ok(_) => {},
+                    .Err(_) => { say("NO ANSWER to look $rest"); return },
+                }
+            }
+        },
+        "until" => {
+            let want = std.num.parse_u64(right) catch { _ => 0 }
+            let t0 = std.perf.now_ns()
+            while (std.perf.now_ns() - t0) / 1_000_000_000 < 20 {
+                let n = find(mut e, left, asks, news).0
+                if n == want { say("until $left: $want files after ${(std.perf.now_ns() - t0) / 1_000_000} ms"); return }
+                // As the window does: search again only when the engine says that something changed.
+                while (std.perf.now_ns() - t0) / 1_000_000_000 < 20 {
+                    match news.recv_timeout(1_000_000_000) {
+                        .Ok(.Renewed) => break,
+                        .Ok(.Current { read, removed, .. }) => { if read + removed > 0 { break } },
+                        _ => {},
+                    }
+                }
+            }
+            say("GAVE UP until $left = $want")
+        },
+        "queries" => {
+            let text = std.text.from_utf8_lossy((std.sys.Fs.read(rest) catch { _ => { say("can't read $rest"); return } }).view_of())
+            for l in text.split("\n") {
+                let end: u64 = 0
+                while end < l.len() && l.byte(end) != '\t' { end += 1 }
+                if end == 0 { continue }
+                let q = l[0..end].clone()
+                let one = find(mut e, q, asks, news)
+                let best = one.2
+                let whole = one.3
+                for _i in 0..5 { let r = find(mut e, q, asks, news); best = std.num.min<u64>(best, r.2); whole = std.num.min<u64>(whole, r.3) }
+                say("q\t$q\t${one.0}\t${one.2}\t$best\t$whole")
+            }
+        },
+        "wait" => std.time.sleep(std.time.millis((std.num.parse_u64(rest) catch { _ => 0 }).to_i64())),
+        "limit" => { e.limit = std.num.parse_u64(rest) catch { _ => 200 } },
+        "memory" => {
+            let text = std.text.from_utf8_lossy((std.sys.Fs.read("/proc/self/status") catch { _ => [] }).view_of())
+            for l in text.split("\n") { if l.starts_with("VmHWM") || l.starts_with("VmRSS") || l.starts_with("RssAnon") { say(l.clone()) } }
+        },
+        _ => say("unknown: $line"),
+    }
+}

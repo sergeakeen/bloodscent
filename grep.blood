@@ -1,0 +1,173 @@
+/// `grep`: the lines that match a regular expression, in the text the index already holds, so also
+/// inside PDF and Office files. It reads all of that text; there is no index for this.
+namespace bloodscent
+
+priv struct Pattern { priv matcher: regex.Matcher }
+
+/// `flags`: `i` ignores case, `w` finds whole words, `F` takes the pattern as plain text.
+priv fn compile_pattern(text: str, flags: str) -> Pattern fails { Usage } {
+    if text.is_empty() { fail Usage { problem: "nothing to look for" } }
+    let source = if flags.contains("i") { "(?i)" } else { "" }
+    if flags.contains("F") {
+        for i in 0..text.len() { if text.byte(i) == '\n' { fail Usage { problem: "a pattern can't span lines" } } }
+        source.push(plain_pattern(text))
+    } else { source.push(text) }
+    let matcher = regex.Matcher.compile(source, regex.CompileOptions { word: flags.contains("w"), budget: .Runtime }) catch {
+        regex.Refused { why, .. } => fail Usage { problem: "can't use this pattern: $why" },
+    }
+    Pattern { matcher }
+}
+
+/// A pattern for exactly `text`.
+priv fn plain_pattern(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b > ' ' && b < 127 && !is_letter(b) && !(b >= '0' && b <= '9') && b != '_' { out.push(text[from..i]); out.push("\\"); from = i }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+/// The filters that may follow a pattern, such as `type:pdf in:bills`.
+priv fn only_filters(text: str) -> Query fails { Usage } {
+    let q = parse_query(text)
+    if !q.problem.is_empty() { fail Usage { problem: q.problem } }
+    if q.terms.len() > 0 { fail Usage { problem: "after the pattern only filters such as type:pdf or in:bills can follow, not ${q.terms[0].text}; quote a pattern with spaces" } }
+    if q.without.len() > 0 { fail Usage { problem: "grep can't leave out words; use type:, in:, after: and before:" } }
+    q
+}
+
+/// A matching line: its bytes in the text, its number from 1, and its first match.
+@derive(Copy)
+priv struct LineHit { priv start: u64, priv end: u64, priv line: u64, priv lo: u64, priv hi: u64 }
+
+/// The first `most` matching lines of `text`, and how many match in all. A page break ends a line
+/// too, but isn't counted as one. Lines without anything visible are passed over.
+priv fn matching_lines(p: Pattern, text: str, most: u64) -> (Vec<LineHit>, u64) {
+    let out: Vec<LineHit> = []
+    let count: u64 = 0
+    let line: u64 = 1
+    let start: u64 = 0
+    let visible = false
+    for i in 0..text.len() + 1 {
+        let b = if i < text.len() { text.byte(i) } else { '\n' }
+        if b > ' ' { visible = true; continue }
+        if b != '\n' && b != 12 { continue }
+        if visible {
+            let end = if text.byte(i - 1) == '\r' { i - 1 } else { i }
+            if regex.find(p.matcher, text[start..end]) is .Some(s) {
+                count += 1
+                if out.len() < most { out.push(LineHit { start, end, line, lo: start + s.lo, hi: start + s.hi }) }
+            }
+        }
+        if b == '\n' { line += 1 }
+        start = i + 1
+        visible = false
+    }
+    (out, count)
+}
+
+priv const LINE_BYTES: u64 = 400
+
+/// The line, or the part around its first match when it's long, with every match marked.
+priv fn shown_line(p: Pattern, text: str, h: LineHit) -> str {
+    let from = h.start
+    let to = h.end
+    if to - from > LINE_BYTES {
+        if h.lo - from > 120 { from = text.floor_char_boundary(h.lo - 120) }
+        to = text.floor_char_boundary(std.num.min<u64>(from + LINE_BYTES, to))
+    }
+    let marks: Vec<Word> = []
+    let all = regex.find_all(p.matcher, text[h.start..h.end])
+    for k in 0..all.len() {
+        let s = all.get(k)
+        if s.hi > s.lo && h.start + s.lo >= from && h.start + s.hi <= to { marks.push(Word { start: h.start + s.lo, end: h.start + s.hi }) }
+    }
+    "${if from > h.start { "..." } else { "" }}${tidy(text[from..to], from, marks.view_of())}${if to < h.end { "..." } else { "" }}"
+}
+
+@derive(std.Json)
+priv struct JsonLine { id: str, page: u64, line: u64, heading: str, text: str, found: str }
+
+@derive(std.Json)
+priv struct JsonGrepFile { id: str, path: str, kind: str, modified: str, revision: str, matching_lines: u64, lines: Vec<JsonLine> }
+
+@derive(std.Json)
+priv struct JsonGrep { version: u64, files_found: u64, lines_found: u64, truncated: bool, unsearchable_files: u64, last_check: str, results: Vec<JsonGrepFile> }
+
+priv fn run_grep(path: str, p: Pattern, q: Query, a: Args) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let (out, code) = grep_answer(path, p, q, a, std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty())?
+    std.sys.Stdio.write_out(out)?
+    code
+}
+
+/// What `grep` prints, and its exit status. Files come in the order of their paths.
+priv fn grep_answer(path: str, p: Pattern, q: Query, a: Args, color: bool) -> (str, u8) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let ok = allowed(mut db, q)?
+    let bare = a.flags.contains("l")
+    let g = JsonGrep { version: JSON_VERSION, files_found: 0, lines_found: 0, truncated: false, unsearchable_files: int_query(mut db, "SELECT count(*) FROM docs WHERE state <> 0", [])?.to_u64(), last_check: last_check(mut db)?, results: [] }
+    let used: u64 = 0
+    let docs = db.query("SELECT id, path, kind, mtime, rev FROM docs WHERE state = 0 ORDER BY path")?
+    for i in 0..docs.len() {
+        let doc = cell_int(docs, i, 0)
+        if ok is .Some(set) { if !set.contains(doc) { continue } }
+        let range = [bsqlite.OwnedVal.Int((doc << 16) + 1), bsqlite.OwnedVal.Int(((doc + 1) << 16) - 1)]
+        // The full-text table's own storage. Asked for a range, the table itself is read from the start.
+        let rows = db.query_params("SELECT id, c1 FROM words_content WHERE id BETWEEN ?1 AND ?2 ORDER BY id", range)?
+        // Joined, the passages are the whole text, so a line cut in two is whole again.
+        let text = ""
+        let starts: Vec<u64> = []
+        for r in 0..rows.len() { starts.push(text.len()); text.push(cell_str(rows, r, 1)) }
+        let (hits, count) = matching_lines(p, text, if g.results.len() < a.limit { a.passages } else { 0 })
+        if count == 0 { continue }
+        g.files_found += 1
+        g.lines_found += count
+        if hits.len() == 0 { g.truncated = true; continue }
+        let file = JsonGrepFile { id: "d$doc", path: cell_str(docs, i, 1), kind: cell_str(docs, i, 2), modified: moment(cell_int(docs, i, 3)), revision: cell_str(docs, i, 4), matching_lines: count, lines: [] }
+        let cost = tokens_of(file.path) + 40
+        if !bare {
+            if count > hits.len() { g.truncated = true }
+            let at: u64 = 0
+            for h in hits {
+                while at + 1 < starts.len() && starts[at + 1] <= h.lo { at += 1 }
+                let part = db.query_params("SELECT page, heading FROM parts WHERE id = ?1", [bsqlite.OwnedVal.Int(cell_int(rows, at, 0))])?
+                let line = JsonLine { id: "d$doc.${cell_int(rows, at, 0) & 65_535}", page: cell_int(part, 0, 0).to_u64(), line: h.line, heading: cell_str(part, 0, 1), text: shown_line(p, text, h).clone(), found: clip(text[h.lo..h.hi].clone(), LINE_BYTES) }
+                let more = tokens_of(line.text) + tokens_of(line.found) + 25
+                if a.max_tokens > 0 && used + cost + more > a.max_tokens { g.truncated = true; break }
+                cost += more
+                file.lines.push(line)
+            }
+            if file.lines.len() == 0 { continue }
+        } else if a.max_tokens > 0 && used + cost > a.max_tokens { g.truncated = true; continue }
+        used += cost
+        g.results.push(file)
+    }
+    let ms = (std.perf.now_ns() - t0) / 1_000_000
+    let code: u8 = if g.files_found == 0 { 1 } else { 0 }
+    if a.json {
+        for i in 0..g.results.len() { for k in 0..g.results[i].lines.len() { g.results[i].lines[k].text = g.results[i].lines[k].text.replace(MARK_ON, "").replace(MARK_OFF, "") } }
+        return ("${std.json.encode(g)}\n", code)
+    }
+    let on = if color { "\x1b[1;33m" } else { "[" }
+    let off = if color { "\x1b[0m" } else { "]" }
+    let out = ""
+    for f in g.results {
+        out.push("${tidy(f.path, 0, [])}  (${f.id}${if bare { ", ${f.matching_lines} lines" } else { "" }})\n")
+        for l in f.lines {
+            let at = place(l.page, l.line, l.heading, false)
+            out.push("  $at: ${l.text.replace(MARK_ON, on).replace(MARK_OFF, off)}\n")
+        }
+        if !bare { if f.matching_lines > f.lines.len() { out.push("  and ${f.matching_lines - f.lines.len()} more lines\n") }; out.push("\n") }
+    }
+    if g.files_found == 0 { out.push("Nothing found") } else {
+        out.push("${g.lines_found} lines in ${g.files_found} files")
+        if g.files_found > g.results.len() { out.push(", ${g.results.len()} files shown") }
+    }
+    out.push(" ($ms ms)\n")
+    (out, code)
+}

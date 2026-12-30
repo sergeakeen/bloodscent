@@ -1,0 +1,177 @@
+/// Excel workbooks and PowerPoint presentations: like Word, ZIP archives of XML.
+namespace bloodscent
+
+/// The number in `xl/worksheets/sheet12.xml`, given what stands before and after it.
+priv fn numbered(path: str, before: str, after: str) -> Option<u64> {
+    if !path.starts_with(before) || !path.ends_with(after) || path.len() <= before.len() + after.len() { return .None }
+    let digits = path[before.len()..path.len() - after.len()].clone();
+    .Some(std.num.parse_u64(digits) catch { _ => return .None })
+}
+
+/// The archive's entries matching `before`N`after`, as `(N, entry)` in the order of N.
+priv fn parts_named(archive: zip.Archive, before: str, after: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let entries = archive.entries()
+    for i in 0..entries.len() { if numbered(entries[i].path, before, after) is .Some(n) { out.push((n, i)) } }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}
+
+priv fn attribute(token: xml.Token, buf: [u8], name: str) -> str {
+    let .Some(a) = token.attr(buf, name) else { return "" }
+    a.value(buf).clone()
+}
+
+priv fn office_failure(data: [u8]) -> Option<Extracted> {
+    // Office stores password-protected documents in its older container format, not in a ZIP.
+    if data.len() >= 4 && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0 { return .Some(Extracted.failed(.Locked, "")) };
+    .None
+}
+
+priv fn extract_xlsx(data: [u8]) -> Extracted {
+    if office_failure(data) is .Some(bad) { return bad.clone() }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(data, opts) catch { e => return Extracted.failed(.Damaged, "$e") }
+    let shared: Vec<str> = []
+    let names: Vec<str> = []
+    let trouble = ""
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let path = entries[i].path.clone()
+        if path != "xl/sharedStrings.xml" && path != "xl/workbook.xml" { continue }
+        let part = archive.bytes_at(i, opts) catch { e => { trouble = "$path: $e"; continue } }
+        if path == "xl/workbook.xml" { sheet_names(part.view_of(), mut names) catch { e => { trouble = "$path: $e" } } }
+        else { shared_strings(part.view_of(), mut shared) catch { e => { trouble = "$path: $e" } } }
+    }
+    let out = ""
+    let sheets = parts_named(archive, "xl/worksheets/sheet", ".xml")
+    for k in 0..sheets.len() {
+        if out.len() > MAX_TEXT { break }
+        let part = archive.bytes_at(sheets[k].1, opts) catch { e => { trouble = "sheet ${k + 1}: $e"; continue } }
+        // The sheet's name becomes the heading of its passages.
+        let body = ""
+        push_sheet(part.view_of(), shared.view_of(), mut body) catch { e => { trouble = "sheet ${k + 1}: $e" } }
+        if body.is_empty() { continue }
+        out.push("# ${if k < names.len() { names[k].clone() } else { "Sheet ${k + 1}" }}\n$body")
+    }
+    if sheets.len() == 0 { return Extracted.failed(.Damaged, if trouble.is_empty() { "no Excel workbook inside" } else { trouble }) }
+    let done = finish_text(move out, "the workbook is empty")
+    if done.note.is_empty() { done.note = trouble }
+    done
+}
+
+priv fn sheet_names(data: [u8], mut out: Vec<str>) fails { xml.Error } {
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    loop {
+        match s.next()? {
+            .Token { token } => {
+                let buf = s.buffer()
+                if (token.kind is .StartTag | .EmptyTag) && token.named(buf, "sheet") { out.push(attribute(token, buf, "name")) }
+            },
+            .NeedMore | .Eof => return,
+        }
+    }
+}
+
+priv fn shared_strings(data: [u8], mut out: Vec<str>) fails { xml.Error } {
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    let cur = ""
+    let inside = false
+    // Pronunciation guides repeat the text.
+    let guide = false
+    let bytes: u64 = 0
+    loop {
+        match s.next()? {
+            .Token { token } => {
+                let buf = s.buffer()
+                match token.kind {
+                    .StartTag => { if token.named(buf, "t") { inside = true } else if token.named(buf, "rPh") { guide = true } },
+                    .EndTag => {
+                        if token.named(buf, "t") { inside = false }
+                        else if token.named(buf, "rPh") { guide = false }
+                        else if token.named(buf, "si") { bytes += cur.len(); out.push(std.mem.take(mut cur)) }
+                    },
+                    .EmptyTag => { if token.named(buf, "si") { out.push("") } },
+                    .Text => { if inside && !guide { cur.push(xml.decode(token.content(buf))) } },
+                    _ => {},
+                }
+                if bytes > MAX_TEXT * 4 { return }
+            },
+            .NeedMore | .Eof => return,
+        }
+    }
+}
+
+/// One line per row, cells separated by tabs.
+priv fn push_sheet(data: [u8], shared: [str], mut out: str) fails { xml.Error } {
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    let kind = ""
+    let inside = false
+    let cell = ""
+    let row = ""
+    loop {
+        match s.next()? {
+            .Token { token } => {
+                let buf = s.buffer()
+                match token.kind {
+                    .StartTag => {
+                        if token.named(buf, "c") { kind = attribute(token, buf, "t"); cell = "" }
+                        else if token.named(buf, "v") || token.named(buf, "t") { inside = true }
+                    },
+                    .EndTag => {
+                        if token.named(buf, "v") || token.named(buf, "t") { inside = false }
+                        else if token.named(buf, "c") {
+                            if kind == "s" { let n = std.num.parse_u64(cell) catch { _ => shared.len() }; cell = if n < shared.len() { shared[n].clone() } else { "" } }
+                            else if kind == "b" { cell = if cell == "1" { "TRUE" } else { "FALSE" } }
+                            if !cell.is_empty() { if !row.is_empty() { row.push("\t") }; row.push(cell.replace("\n", " ")) }
+                        } else if token.named(buf, "row") {
+                            if !row.is_empty() { out.push(row); out.push("\n"); row = "" }
+                        }
+                    },
+                    .Text => { if inside { cell.push(xml.decode(token.content(buf))) } },
+                    _ => {},
+                }
+                if out.len() > MAX_TEXT { return }
+            },
+            .NeedMore | .Eof => return,
+        }
+    }
+}
+
+priv fn extract_pptx(data: [u8]) -> Extracted {
+    if office_failure(data) is .Some(bad) { return bad.clone() }
+    let opts = zip.Options.default()
+    let archive = zip.Archive.from_bytes_with(data, opts) catch { e => return Extracted.failed(.Damaged, "$e") }
+    let slides = parts_named(archive, "ppt/slides/slide", ".xml")
+    if slides.len() == 0 { return Extracted.failed(.Damaged, "no presentation inside") }
+    // Notes say in a separate file which slide they belong to.
+    let notes: Map<u64, u64> = Map.new()
+    let bodies: Map<u64, u64> = Map.new()
+    for n in parts_named(archive, "ppt/notesSlides/notesSlide", ".xml") { bodies.insert(n.0, n.1) }
+    for r in parts_named(archive, "ppt/notesSlides/_rels/notesSlide", ".xml.rels") {
+        let part = archive.bytes_at(r.1, opts) catch { _ => continue }
+        let text = std.text.from_utf8_lossy(part.view_of())
+        for piece in text.split("\"") { if numbered(piece, "../slides/slide", ".xml") is .Some(n) { if bodies.get_cloned(r.0) is .Some(at) { notes.insert(n, at) } } }
+    }
+    let out = ""
+    let trouble = ""
+    for k in 0..slides.len() {
+        if k > 0 { out.push("\x0c") }
+        if out.len() > MAX_TEXT { break }
+        let list: Vec<u64> = [slides[k].1]
+        if notes.get_cloned(slides[k].0) is .Some(at) { list.push(at) }
+        for at in list {
+            let part = archive.bytes_at(at, opts) catch { e => { trouble = "slide ${k + 1}: $e"; continue } }
+            push_word_xml(part.view_of(), mut out) catch { e => { trouble = "slide ${k + 1}: $e" } }
+        }
+    }
+    let done = finish_text(move out, "the presentation has no text")
+    if done.note.is_empty() { done.note = trouble }
+    done
+}

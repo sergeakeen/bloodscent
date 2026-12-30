@@ -1,0 +1,206 @@
+/// Turns one file's bytes into searchable text.
+namespace bloodscent
+
+/// The most text kept from one file. Longer files are indexed up to this point.
+pub const MAX_TEXT: u64 = 4_194_304
+/// Files larger than this are listed but not read.
+pub const MAX_FILE: u64 = 209_715_200
+
+/// How reading a file ended.
+@derive(Copy, Eq, Show)
+pub enum State {
+    Ok
+    /// Read correctly, but it holds no text (a scan, or fonts that don't say what they spell).
+    NoText
+    /// Password protected.
+    Locked
+    Damaged
+    /// Not a text file after all.
+    Binary
+    /// The system refused to open it.
+    Unreadable
+    TooLarge
+    Crashed
+    TimedOut
+}
+
+pub fn State.code(s: State) -> u8 {
+    match s {
+        .Ok => 0,
+        .NoText => 1,
+        .Locked => 2,
+        .Damaged => 3,
+        .Binary => 4,
+        .Unreadable => 5,
+        .TooLarge => 6,
+        .Crashed => 7,
+        .TimedOut => 8,
+    }
+}
+
+pub fn State.from_code(c: u8) -> State {
+    match c {
+        0 => .Ok,
+        1 => .NoText,
+        2 => .Locked,
+        3 => .Damaged,
+        4 => .Binary,
+        5 => .Unreadable,
+        6 => .TooLarge,
+        7 => .Crashed,
+        _ => .TimedOut,
+    }
+}
+
+/// What a person should read about a file that has no searchable text.
+pub fn State.describe(s: State) -> str {
+    match s {
+        .Ok => "indexed",
+        .NoText => "no readable text (probably a scan)",
+        .Locked => "password protected",
+        .Damaged => "damaged or not supported",
+        .Binary => "not a text file",
+        .Unreadable => "could not be opened",
+        .TooLarge => "too large",
+        .Crashed => "the reader crashed on it",
+        .TimedOut => "took too long to read",
+    }
+}
+
+pub struct Extracted {
+    pub state: State
+    pub text: str
+    /// Detail for `bloodscent status --failed`; empty when there is nothing to add.
+    pub note: str
+}
+
+pub fn Extracted.failed(state: State, note: str) -> Extracted {
+    Extracted { state, text: "", note: note.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Text, Docx, Pdf, Xlsx, Pptx, Mail, Html }
+
+/// Whether form feeds in its text separate pages.
+pub fn Kind.paged(k: Kind) -> bool { k is .Pdf | .Pptx }
+
+pub fn Kind.label(k: Kind) -> str {
+    match k { .Text => "text", .Docx => "docx", .Pdf => "pdf", .Xlsx => "xlsx", .Pptx => "pptx", .Mail => "email", .Html => "html" }
+}
+
+/// Lower-case extensions read as plain text, each between spaces.
+priv const TEXT_EXTENSIONS: str = " txt text md markdown mdx rst org adoc asciidoc tex bib log csv tsv json jsonl ndjson yaml yml toml ini cfg conf env properties xml css scss sass less js mjs cjs jsx ts tsx vue svelte py pyi rb php pl pm lua r jl java kt kts scala groovy gradle c h cc cpp cxx hpp hh hxx cs fs vb go rs swift m mm zig nim d dart ex exs erl hrl hs ml mli clj cljs lisp el scm sql sh bash zsh fish ps1 psm1 bat cmd awk sed asm s v vhd blood proto graphql gql tf hcl cmake make mk dockerfile patch diff srt vtt ics vcf "
+
+/// The reader for `name`, by extension; `.None` for files bloodscent doesn't index.
+pub fn kind_of(name: str) -> Option<Kind> {
+    let lower = std.text.ascii_lower_str(name)
+    let dot: Option<u64> = .None
+    for i in 0..lower.len() { if lower.byte(i) == '.' { dot = .Some(i) } }
+    let .Some(at) = dot else {
+        if lower == "readme" || lower == "license" || lower == "makefile" || lower == "dockerfile" || lower == "changelog" || lower == "notes" {
+            return .Some(.Text)
+        }
+        return .None
+    }
+    let ext = lower[at + 1..lower.len()]
+    if ext.is_empty() { return .None }
+    if ext == "pdf" { return .Some(.Pdf) }
+    if ext == "xlsx" || ext == "xlsm" { return .Some(.Xlsx) }
+    if ext == "pptx" || ext == "pptm" { return .Some(.Pptx) }
+    if ext == "eml" { return .Some(.Mail) }
+    if ext == "html" || ext == "htm" || ext == "xhtml" { return .Some(.Html) }
+    if ext == "docx" || ext == "docm" { return .Some(.Docx) }
+    if TEXT_EXTENSIONS.contains(" $ext ") { return .Some(.Text) }
+    .None
+}
+
+pub fn extract(kind: Kind, data: [u8]) -> Extracted {
+    match kind {
+        .Text => extract_plain(data),
+        .Docx => extract_docx(data),
+        .Pdf => extract_pdf(data),
+        .Xlsx => extract_xlsx(data),
+        .Pptx => extract_pptx(data),
+        .Mail => extract_eml(data),
+        .Html => {
+            let x = extract_plain(data)
+            if x.state is .Ok { finish_text(move html_text(x.text), "the page has no text") } else { x }
+        },
+    }
+}
+
+/// Cuts `s` to at most `max` bytes without splitting a character.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    s[0..s.floor_char_boundary(max)].clone()
+}
+
+priv fn has_text(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) > ' ' { return true } }
+    false
+}
+
+/// Ends an extraction: `Ok` when `text` has something to find, `NoText` otherwise.
+priv fn finish_text(move text: str, empty_note: str) -> Extracted {
+    if !has_text(text) { return Extracted.failed(.NoText, empty_note) }
+    if text.len() > MAX_TEXT {
+        return Extracted { state: .Ok, text: clip(text, MAX_TEXT).clone(), note: "only the first 4 MB of text is indexed" }
+    }
+    Extracted { state: .Ok, text, note: "" }
+}
+
+/// UTF-8, UTF-16 with a byte order mark, or an older 8-bit encoding for anything else that isn't binary.
+priv fn extract_plain(data: [u8]) -> Extracted {
+    let n = data.len()
+    if n >= 2 && data[0] == 0xFF && data[1] == 0xFE { return finish_text(move utf16_text(data[2..n], false), "") }
+    if n >= 2 && data[0] == 0xFE && data[1] == 0xFF { return finish_text(move utf16_text(data[2..n], true), "") }
+    let start: u64 = if n >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF { 3 } else { 0 }
+    let probe = std.num.min<u64>(n, 8192)
+    for i in 0..probe {
+        if data[i] == 0 { return Extracted.failed(.Binary, "") }
+    }
+    // Four spare bytes, so the cut below never lands inside the last character kept.
+    let end = std.num.min<u64>(n, MAX_TEXT + 4)
+    let body = data[start..end]
+    if n > end {
+        return finish_text(move std.text.from_utf8_lossy(body), "")
+    }
+    let text = std.text.from_utf8_slice(body) catch { std.Malformed { .. } => from_unknown(body) }
+    finish_text(move text, "")
+}
+
+/// Decodes UTF-16 code units, replacing lone surrogates with U+FFFD.
+pub fn utf16_text(b: [u8], big: bool) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i + 1 < b.len() && out.len() <= MAX_TEXT {
+        let u = utf16_unit(b, i, big)
+        i += 2
+        if u >= 0xD800 && u < 0xDC00 && i + 1 < b.len() {
+            let lo = utf16_unit(b, i, big)
+            if lo >= 0xDC00 && lo < 0xE000 {
+                i += 2
+                push_scalar(mut out, 0x10000 + ((u - 0xD800) << 10) + (lo - 0xDC00))
+                continue
+            }
+        }
+        push_scalar(mut out, u)
+    }
+    out
+}
+
+priv fn utf16_unit(b: [u8], i: u64, big: bool) -> u32 {
+    let x = b[i].to_u32()
+    let y = b[i + 1].to_u32()
+    if big { (x << 8) | y } else { (y << 8) | x }
+}
+
+/// Appends code point `c`, or U+FFFD when it is not a character.
+pub fn push_scalar(mut out: str, c: u32) {
+    if c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) {
+        out.push("\u{FFFD}")
+        return
+    }
+    let v = std.text.Char.check(c) ?? std.text.windows_1252_char('?')
+    std.text.push_char(mut out, v)
+}

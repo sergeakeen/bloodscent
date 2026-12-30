@@ -1,0 +1,76 @@
+/// Cuts a document's text into passages of a few paragraphs, so a search can point at the place and
+/// not just the file. The passages follow each other without gaps: joined, they are the whole text.
+namespace bloodscent
+
+pub struct Passage {
+    pub start: u64
+    pub end: u64
+    /// Page in a PDF or slide in a presentation; `0` when the document has none.
+    pub page: u64
+    /// Line of the document the passage starts on, from 1.
+    pub line: u64
+    /// The nearest Markdown heading above.
+    pub heading: str
+}
+
+/// Lengths in characters: about 350 tokens of English when paragraphs allow it.
+priv const GOOD: u64 = 900
+priv const FULL: u64 = 1400
+priv const MOST: u64 = 2000
+/// Passages per document that fit in an identifier.
+pub const MAX_PASSAGES: u64 = 65_000
+
+/// `paged`: form feeds separate pages. `marked`: lines starting with `#` are headings.
+pub fn split_passages(text: str, paged: bool, marked: bool) -> Vec<Passage> {
+    let out: Vec<Passage> = []
+    let start: u64 = 0
+    let page: u64 = if paged { 1 } else { 0 }
+    let line: u64 = 1
+    let first_line: u64 = 1
+    let heading = ""
+    let chars: u64 = 0
+    let visible = false
+    let fenced = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let at_line = i == 0 || text.byte(i - 1) == '\n' || text.byte(i - 1) == 12
+        let blank = at_line && (b == '\n' || b == '\r')
+        if marked && at_line && b == '`' && text[i..text.len()].starts_with("```") { fenced = !fenced }
+        let head = marked && !fenced && at_line && b == '#'
+        let cut = b == 12 || head || (blank && chars >= GOOD) || (at_line && chars >= FULL) || (b == ' ' && chars >= MOST) || chars >= MOST * 2
+        if cut && text.is_char_boundary(i) && (visible || (b == 12 && i > start)) && out.len() < MAX_PASSAGES {
+            out.push(Passage { start, end: i, page, line: first_line, heading: heading.clone() })
+            start = i
+            chars = 0
+            visible = false
+            first_line = line
+        }
+        if b == 12 && paged { page += 1 }
+        if head { heading = heading_at(text, i) }
+        if b == '\n' { line += 1; if !visible { first_line = line } }
+        if b > ' ' { visible = true }
+        if b < 128 || b >= 192 { chars += 1 }
+        i += 1
+    }
+    if start < text.len() { out.push(Passage { start, end: text.len(), page, line: first_line, heading }) }
+    out
+}
+
+priv fn heading_at(text: str, at: u64) -> str {
+    let end = at
+    while end < text.len() && text.byte(end) != '\n' && text.byte(end) != 12 { end += 1 }
+    let from = at
+    while from < end && (text.byte(from) == '#' || text.byte(from) == ' ') { from += 1 }
+    clip(text[from..end].trim().clone(), 160)
+}
+
+/// A short mark of a text's exact content, to tell whether a quoted document has changed since.
+pub fn revision_of(text: str) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()).wrapping_mul(0x100000001b3) }
+    let digits = "0123456789abcdef"
+    let out = ""
+    for k in 0..8 { let d = (h >> (60 - k * 4)) & 15; out.push(digits[d..d + 1]) }
+    out
+}

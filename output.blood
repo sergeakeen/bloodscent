@@ -1,0 +1,280 @@
+/// What `search`, `read` and `status` print, for people and as JSON. The JSON only ever gains
+/// fields within one `version`.
+namespace bloodscent
+
+priv const JSON_VERSION: u64 = 1
+
+@derive(std.Json)
+priv struct JsonPassage { id: str, page: u64, line: u64, heading: str, text: str }
+
+@derive(std.Json)
+priv struct JsonFile { id: str, path: str, kind: str, modified: str, revision: str, complete: bool, matching_passages: u64, passages: Vec<JsonPassage> }
+
+@derive(std.Json)
+priv struct JsonSearch { version: u64, complete: bool, files_found: u64, truncated: bool, unsearchable_files: u64, last_check: str, results: Vec<JsonFile> }
+
+@derive(std.Json)
+priv struct JsonRead { version: u64, id: str, path: str, kind: str, revision: str, first_page: u64, first_line: u64, truncated: bool, next: str, text: str }
+
+@derive(std.Json)
+priv struct JsonKind { kind: str, files: u64, without_text: u64 }
+
+@derive(std.Json)
+priv struct JsonFailure { path: str, reason: str }
+
+@derive(std.Json)
+priv struct JsonStatus { version: u64, folders: Vec<str>, last_check: str, files: u64, unsearchable_files: u64, kinds: Vec<JsonKind>, failures: Vec<JsonFailure>, index: str }
+
+/// Leaves out what isn't known: a page or line of 0.
+priv fn place(page: u64, line: u64, heading: str, paged: bool) -> str {
+    let at = if page > 0 { "page $page" } else if paged { "" } else { "line $line" }
+    let head = tidy(heading, 0, [])
+    if head.is_empty() { at } else { "$at, $head" }
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn moment(ns: i64) -> str {
+    if ns <= 0 { return "" }
+    let s = ns / 1_000_000_000 % 86_400
+    "${day_of(ns)}T${two(s / 3600)}:${two(s % 3600 / 60)}:${two(s % 60)}Z"
+}
+
+priv fn last_check(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    moment(int_query(mut db, "SELECT coalesce(max(value), 0) FROM facts WHERE name = 'checked'", [])?)
+}
+
+/// Brings the index up to date without a word, until `calls` is closed; notes in `called` when
+/// something came through it. Returns the milliseconds to count for `pause_after`.
+priv fn refresh(path: str, calls: std.sync.Channel<bool>, mut called: u64) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
+    let exe = std.sys.Process.self_path()?
+    let ms: u64 = 0
+    for r in prepare_index(path, [])? {
+        ms += index_folder(path, exe, r, { _done, _total => still_open(calls, mut called) })?.check_ms
+        if !still_open(calls, mut called) { return ms }
+    }
+    let t0 = std.perf.now_ns()
+    // When it can't be made, trying again must not take up all the time.
+    if !finish_check(path, { || still_open(calls, mut called) })? { ms += (std.perf.now_ns() - t0) / 1_000_000 }
+    ms
+}
+
+/// The same, unless another bloodscent is bringing the index up to date already.
+priv fn refresh_if_free(path: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
+    let calls: std.sync.Channel<bool> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move calls)
+    let called: u64 = 0
+    let _ = refresh(path, calls, mut called) catch { bsqlite.Error.Busy => 0, e => fail e }
+}
+
+priv fn run_search(path: str, q: Query, a: Args) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let words = no_words()
+    defer Words.close(move words)
+    let (out, code) = search_answer(path, mut words, q, a, std.sys.Stdio.is_tty(1) && (std.sys.Env.var("NO_COLOR") ?? "").is_empty())?
+    std.sys.Stdio.write_out(out)?
+    code
+}
+
+/// What `search` prints, and its exit status. `words` is opened when needed and can be used again.
+priv fn search_answer(path: str, mut words: Words, q: Query, a: Args, color: bool) -> (str, u8) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let whole = a.max_tokens > 0
+    follow_words(mut words, path, mut db)
+    let found = search_words(mut db, mut words, q, a.limit, if whole { std.num.max<u64>(a.passages, 5) } else { a.passages })?
+    let truncated = found.files > found.hits.len()
+    if whole { truncated = fit(mut found.hits, a.max_tokens) || truncated }
+    let ms = (std.perf.now_ns() - t0) / 1_000_000
+    let out = ""
+    if a.json {
+        let list: Vec<JsonFile> = []
+        for h in found.hits {
+            let parts: Vec<JsonPassage> = []
+            for m in h.matches { parts.push(JsonPassage { id: "d${h.doc}.${m.passage}", page: m.page, line: m.line, heading: m.heading.clone(), text: if whole { m.text.trim().clone() } else { m.excerpt.replace(MARK_ON, "").replace(MARK_OFF, "") } }) }
+            list.push(JsonFile { id: "d${h.doc}", path: h.path.clone(), kind: h.kind.clone(), modified: moment(h.mtime), revision: h.revision.clone(), complete: h.complete, matching_passages: h.count, passages: parts })
+        }
+        let bad = int_query(mut db, "SELECT count(*) FROM docs WHERE state <> 0", [])?.to_u64()
+        out.push(std.json.encode(JsonSearch { version: JSON_VERSION, complete: found.complete, files_found: found.files, truncated, unsearchable_files: bad, last_check: last_check(mut db)?, results: list }))
+        out.push("\n")
+    } else {
+        let on = if color { "\x1b[1;33m" } else { "[" }
+        let off = if color { "\x1b[0m" } else { "]" }
+        if !found.complete && found.hits.len() > 0 { out.push("No file has all of those words. The closest:\n\n") }
+        for h in found.hits {
+            out.push("${tidy(h.path, 0, [])}  (d${h.doc})\n")
+            for m in h.matches {
+                let at = place(m.page, m.line, m.heading, h.kind == "pdf")
+                if !at.is_empty() { out.push("  $at\n") }
+                if whole { out.push("${clean(m.text)}\n") } else { out.push("    ${m.excerpt.replace(MARK_ON, on).replace(MARK_OFF, off)}\n") }
+            }
+            out.push("\n")
+        }
+        out.push(if found.hits.len() == 0 { "Nothing found" } else if found.files > found.hits.len() { "Best ${found.hits.len()} of ${found.files} files" } else { "${found.files} found" })
+        out.push(" ($ms ms)\n")
+    }
+    (out, if found.hits.len() == 0 { 1 } else { 0 })
+}
+
+/// Keeps the best passages that fit in `budget` tokens: each file's best first, then the seconds.
+/// Returns whether something was left out.
+priv fn fit(mut hits: Vec<Hit>, budget: u64) -> bool {
+    let kept: Vec<Vec<u64>> = []
+    for _h in hits { kept.push([]) }
+    let used: u64 = 0
+    let left_out = false
+    let round: u64 = 0
+    loop {
+        let any = false
+        for i in 0..hits.len() {
+            if round >= hits[i].matches.len() { continue }
+            any = true
+            // The path and the fields around a passage count too.
+            let cost = tokens_of(hits[i].matches[round].text) + 25 + (if round == 0 { 60 } else { 0 })
+            if used + cost > budget { left_out = true; continue }
+            used += cost
+            kept[i].push(round)
+        }
+        if !any { break }
+        round += 1
+    }
+    for i in 0..hits.len() {
+        let list: Vec<Match> = []
+        for n in kept[i] { list.push(hits[i].matches[n].clone()) }
+        hits[i].matches = list
+    }
+    hits.retain({ h => h.matches.len() > 0 })
+    left_out
+}
+
+/// Text as it is, without the characters that could command a terminal.
+priv fn clean(s: str) -> str {
+    let out = ""
+    let first = true
+    for l in s.trim().split("\n") { if !first { out.push("\n") }; out.push(tidy(l, 0, [])); first = false }
+    out
+}
+
+/// `d12`, `d12.3` (from passage 3 on) or a path.
+priv fn find_document(mut db: bsqlite.Database, name: str) -> Option<(i64, u64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if name.starts_with("d") {
+        let digits = name[1..name.len()].clone()
+        let parts: Vec<u64> = []
+        let good = true
+        for p in digits.split(".") { parts.push(std.num.parse_u64(p) catch { _ => { good = false; 0 } }) }
+        if good && parts.len() <= 2 && parts[0] < 100_000_000_000 {
+            let id = parts[0].to_i64()
+            if int_query(mut db, "SELECT count(*) FROM docs WHERE id = ?1", [bsqlite.OwnedVal.Int(id)])? > 0 { return .Some((id, if parts.len() == 2 { parts[1] } else { 1 })) }
+        }
+    }
+    let full = full_path(name) catch { _ => return .None }
+    let id = int_query(mut db, "SELECT coalesce(max(id), 0) FROM docs WHERE path = ?1", [bsqlite.OwnedVal.text(full)])?
+    if id == 0 { .None } else { .Some((id, 1)) }
+}
+
+priv fn read_document(path: str, name: str, a: Args) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let r = document_part(path, name, a, [])?
+    if r.text.is_empty() {
+        std.sys.Stdio.eprintln("bloodscent: ${if r.id.is_empty() { "$name is not in the index" } else { "${r.path} has no text there" }}")
+        return 1
+    }
+    if a.json { std.sys.Stdio.write_out("${std.json.encode(r)}\n")? } else {
+        std.sys.Stdio.write_out("${if std.sys.Stdio.is_tty(1) { clean(r.text) } else { r.text }}\n")?
+        if r.truncated { std.sys.Stdio.eprintln("More follows: bloodscent read ${r.next}") }
+    }
+    0
+}
+
+/// The asked part of a document in one of `roots`. Its `id` is empty when there is no such document.
+priv fn document_part(path: str, name: str, a: Args, roots: [str]) -> JsonRead needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let none = JsonRead { version: JSON_VERSION, id: "", path: "", kind: "", revision: "", first_page: 0, first_line: 0, truncated: false, next: "", text: "" }
+    let .Some(at) = find_document(mut db, name)? else { return none }
+    let (id, from) = at
+    let doc = db.query_params("SELECT path, kind, rev FROM docs WHERE id = ?1", [bsqlite.OwnedVal.Int(id)])?
+    if !within(cell_str(doc, 0, 0), roots) { return none }
+    let single = name.starts_with("d") && name.contains(".") && a.pages is .None && a.lines is .None
+    let first = (id << 16) + from.to_i64()
+    let last = if single && a.max_tokens == 0 { first } else { ((id + 1) << 16) - 1 }
+    let parts = db.query_params("SELECT id, page, line FROM parts WHERE id BETWEEN ?1 AND ?2 ORDER BY id", [bsqlite.OwnedVal.Int(first), bsqlite.OwnedVal.Int(last)])?
+    let r = JsonRead { version: JSON_VERSION, id: "d$id", path: cell_str(doc, 0, 0), kind: cell_str(doc, 0, 1), revision: cell_str(doc, 0, 2), first_page: 0, first_line: 0, truncated: false, next: "", text: "" }
+    let used: u64 = 0
+    for i in 0..parts.len() {
+        let page = cell_int(parts, i, 1).to_u64()
+        let line = cell_int(parts, i, 2).to_u64()
+        if a.pages is .Some(p) { if page < p.0 { continue }; if page > p.1 { break } }
+        let row = cell_int(parts, i, 0)
+        let words = db.query_params("SELECT body FROM words WHERE rowid = ?1", [bsqlite.OwnedVal.Int(row)])?
+        let text = cell_str(words, 0, 0)
+        if a.lines is .Some(l) {
+            if line > l.1 { break }
+            // `line` is the first with something on it; the blank ones before it belong here too.
+            let lead: u64 = 0
+            for b in 0..text.len() { if text.byte(b) > ' ' { break }; if text.byte(b) == '\n' { lead += 1 } }
+            let now = if line > lead { line - lead } else { 1 }
+            let some = ""
+            let begin: u64 = 0
+            for b in 0..text.len() {
+                if text.byte(b) != '\n' && b + 1 < text.len() { continue }
+                if now >= l.0 && now <= l.1 {
+                    if some.is_empty() && r.text.is_empty() { line = now }
+                    some.push(text[begin..b + 1])
+                }
+                begin = b + 1
+                now += 1
+            }
+            if some.is_empty() { continue }
+            text = some
+        }
+        if a.max_tokens > 0 && used + tokens_of(text) > a.max_tokens && used > 0 { r.truncated = true; r.next = "d$id.${row & 65_535}"; break }
+        used += tokens_of(text)
+        if r.text.is_empty() { r.first_page = page; r.first_line = line }
+        r.text.push(text)
+    }
+    r
+}
+
+/// The state of the index, as far as `roots` go.
+priv fn status_of(path: str, roots: [str], failures: bool) -> JsonStatus needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let s = JsonStatus { version: JSON_VERSION, folders: [], last_check: last_check(mut db)?, files: 0, unsearchable_files: 0, kinds: [], failures: [], index: path.clone() }
+    for r in all_roots(mut db)? { if within(r, roots) { s.folders.push(r.clone()) } }
+    let rows = db.query("SELECT path, kind, state, note FROM docs ORDER BY kind, path")?
+    for i in 0..rows.len() {
+        let file = cell_str(rows, i, 0)
+        if !within(file, roots) { continue }
+        let kind = cell_str(rows, i, 1)
+        if s.kinds.len() == 0 || s.kinds[s.kinds.len() - 1].kind != kind { s.kinds.push(JsonKind { kind, files: 0, without_text: 0 }) }
+        let k = s.kinds.len() - 1
+        let bad = cell_int(rows, i, 2) != 0
+        s.files += 1
+        s.kinds[k].files += 1
+        if bad { s.unsearchable_files += 1; s.kinds[k].without_text += 1 }
+        let note = tidy(cell_str(rows, i, 3), 0, [])
+        if failures && (bad || !note.is_empty()) { s.failures.push(JsonFailure { path: file, reason: "${State.from_code(cell_int(rows, i, 2).to_u8()).describe()}${if note.is_empty() { "" } else { ": $note" }}" }) }
+    }
+    s
+}
+
+priv fn show_status(path: str, failed: bool, json: bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error, std.sys.IoError } {
+    let s = status_of(path, [], failed || json)?
+    let out = ""
+    if json { out.push("${std.json.encode(s)}\n") }
+    else if failed {
+        for f in s.failures { out.push("${tidy(f.path, 0, [])}\n    ${f.reason}\n") }
+        if s.failures.len() == 0 { out.push("Every indexed file has searchable text.\n") }
+    } else {
+        for r in s.folders { out.push("$r\n") }
+        for k in s.kinds { out.push("  ${k.kind}: ${k.files} files, ${k.without_text} without text\n") }
+        if !s.last_check.is_empty() { out.push("Last checked: ${s.last_check}\n") }
+        let size = std.sys.Fs.stat(path)?.len
+        let dir = folder_of(path, on_windows())
+        for e in std.sys.Fs.list(dir) catch { _ => [] } {
+            if e.name.starts_with("${name_of(path)}.words-") { size += (std.sys.Fs.stat(inside(dir, e.name, on_windows())) catch { _ => continue }).len }
+        }
+        out.push("Index: $path (${size / 1_048_576} MB)\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}

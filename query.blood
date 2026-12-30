@@ -1,0 +1,159 @@
+/// What was typed: words, phrases, `-exclusions` and filters such as `type:pdf` or `after:2025-01`.
+namespace bloodscent
+
+/// One thing to look for: a word, a `"quoted phrase"`, or a `prefix*`.
+@derive(Eq, Show)
+pub struct Term { pub text: str, pub prefix: bool, pub exact: bool = false }
+
+pub struct Query {
+    pub terms: Vec<Term>
+    pub without: Vec<Term>
+    /// Kinds or extensions; any of them will do.
+    pub kinds: Vec<str>
+    /// Lower-case parts of the path that must all appear.
+    pub inside: Vec<str>
+    /// Changed at or after / before, nanoseconds since 1970.
+    pub after: Option<i64>
+    pub before: Option<i64>
+    /// A filter that made no sense, in words for the person who typed it.
+    pub problem: str
+    /// Only files in these folders, whatever the filters say; empty for all.
+    pub roots: Vec<str> = []
+}
+
+pub fn Query.filtered(q: Query) -> bool {
+    q.kinds.len() > 0 || q.inside.len() > 0 || q.after is .Some(_) || q.before is .Some(_) || q.roots.len() > 0
+}
+
+pub fn Query.is_empty(q: Query) -> bool {
+    q.terms.len() == 0 && q.kinds.len() == 0 && q.inside.len() == 0 && q.after is .None && q.before is .None
+}
+
+pub fn parse_query(text: str) -> Query {
+    let q = Query { terms: [], without: [], kinds: [], inside: [], after: .None, before: .None, problem: "" }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= ' ' { i += 1; continue }
+        let minus = b == '-' && i + 1 < text.len() && text.byte(i + 1) > ' '
+        if minus { i += 1 }
+        // A word runs to the next space; quotes keep spaces, also inside `in:"My Documents"`.
+        let word = ""
+        let quoted = false
+        let open = false
+        while i < text.len() {
+            let c = text.byte(i)
+            if c == '"' {
+                // `"one phrase""another"` are two.
+                if open { i += 1; open = false; break }
+                if !word.is_empty() && !word.ends_with(":") { break }
+                open = true
+                quoted = true
+                i += 1
+                continue
+            }
+            if c <= ' ' && !open { break }
+            let next = i + 1
+            while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+            word.push(text[i..next])
+            i = next
+        }
+        if take_filter(mut q, word) { continue }
+        let prefix = !quoted && word.ends_with("*")
+        if words_of(word).len() == 0 { continue }
+        let term = Term { text: word.replace("*", " ").replace("\"", " ").trim().clone(), prefix, exact: quoted }
+        if minus { q.without.push(term) } else { q.terms.push(term) }
+    }
+    q
+}
+
+priv fn take_filter(mut q: Query, word: str) -> bool {
+    let colon: Option<u64> = .None
+    for i in 0..word.len() { if word.byte(i) == ':' { colon = .Some(i); break } }
+    let .Some(at) = colon else { return false }
+    let name = std.text.lower(word[0..at])
+    let value = std.text.lower(word[at + 1..word.len()])
+    if name != "type" && name != "in" && name != "after" && name != "before" { return false }
+    if value.is_empty() { return true }
+    if name == "type" { for k in value.split(",") { if !k.is_empty() { q.kinds.push(k.replace(".", "")) } } }
+    else if name == "in" { q.inside.push(value) }
+    else {
+        match date_ns(value) {
+            .Some(ns) => if name == "after" { q.after = .Some(ns) } else { q.before = .Some(ns) },
+            .None => { q.problem = "$name: needs a date such as 2025, 2025-03 or 2025-03-31" },
+        }
+    }
+    true
+}
+
+/// The start of a year, month or day, in nanoseconds since 1970.
+pub fn date_ns(s: str) -> Option<i64> {
+    let n: Vec<i64> = []
+    for p in s.split("-") { n.push((std.num.parse_u64(p) catch { _ => return .None }).to_i64()) }
+    if n.len() == 0 || n.len() > 3 || n[0] < 1970 || n[0] > 2200 { return .None }
+    let month = if n.len() > 1 { n[1] } else { 1 }
+    let day = if n.len() > 2 { n[2] } else { 1 }
+    if month < 1 || month > 12 || day < 1 || day > 31 { return .None }
+    // Days before the date, counting years from March so the leap day comes last.
+    let y = if month <= 2 { n[0] - 1 } else { n[0] }
+    let m = (month + 9) % 12
+    let days = 365 * y + y / 4 - y / 100 + y / 400 + (m * 306 + 5) / 10 + day - 1 - 719_468;
+    .Some(days * 86_400_000_000_000)
+}
+
+/// `2025-03-31` for a file time.
+pub fn day_of(ns: i64) -> str {
+    let z = ns / 86_400_000_000_000 + 719_468
+    let era = z / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    "$y-${if m < 10 { "0" } else { "" }}$m-${if d < 10 { "0" } else { "" }}$d"
+}
+
+/// Words too common to look for when the query has others.
+priv const COMMON: str = " a an and are as at be by did do does for from had has have how i in is it its me my of on or our that the their there these this to was we were what when where which who why will with you your about и в во не что он на я с со как а то все она так его но да ты к у же вы за бы по от о из ему когда для это этот эта мы при где кто чем или der die das und ist von den mit für auf ein eine im zu des dem "
+
+/// The words worth looking for.
+pub fn telling(terms: Vec<Term>) -> Vec<Term> {
+    let out: Vec<Term> = []
+    for t in terms { if t.exact || !COMMON.contains(" ${std.text.lower(t.text)} ") { out.push(t.clone()) } }
+    if out.len() == 0 { terms.clone() } else { out }
+}
+
+priv const ENDINGS_RU: [str; 58] = [
+    "иями", "ями", "ами", "иях", "иям", "ием", "ией", "ого", "его", "ому", "ему", "ыми", "ими",
+    "ешь", "ишь", "ете", "ите", "али", "или", "ала", "ила", "ать", "ить", "еть",
+    "ях", "ах", "ям", "ам", "ем", "ом", "ей", "ой", "ий", "ый", "ая", "яя", "ое", "ее", "ие", "ые",
+    "ых", "их", "ую", "юю", "ов", "ев", "ию", "ия", "ет", "ит",
+    "а", "я", "о", "е", "и", "ы", "у", "ю",
+]
+
+/// The part of a Russian word that stays the same when its ending changes; `.None` for other words
+/// and for words too short to cut. `ё` counts as `е`.
+pub fn russian_stem(word: str) -> Option<str> {
+    let w = std.text.lower(word).replace("ё", "е")
+    let letters: u64 = 0
+    let i: u64 = 0
+    while i < w.len() {
+        let d = std.text.decode_char(w, i)
+        let n: u32 = d.c
+        if n < 0x430 || n > 0x44F { return .None }
+        letters += 1
+        i += d.len
+    }
+    if letters < 4 { return .None }
+    for e in ENDINGS_RU { if w.ends_with(e) && w.len() - e.len() >= 6 { return .Some(w[0..w.len() - e.len()].clone()) } }
+    if w.ends_with("ь") || w.ends_with("й") { if letters > 4 { return .Some(w[0..w.len() - 2].clone()) } };
+    .Some(w)
+}
+
+/// The full-text expression for one term.
+pub fn match_expression(t: Term) -> str {
+    if !t.exact && !t.prefix { if russian_stem(t.text) is .Some(stem) { return "\"$stem\"*" } }
+    "\"${t.text}\"${if t.prefix { "*" } else { "" }}"
+}

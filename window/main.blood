@@ -1,0 +1,198 @@
+/// Starts the window, with the engine and the errands on threads of their own.
+namespace bloodscent.window
+
+priv const TITLE: str = "bloodscent"
+
+/// The hidden commands that show a system dialog or folder. They run in copies of this program: the
+/// dialogs must be on a main thread, and the window's own must not wait for them.
+priv const CHOOSE_VERB: str = "__choose"
+priv const SHOW_VERB: str = "__show"
+priv const OPEN_VERB: str = "__open"
+
+/// `native/open.c`.
+extern service Shell { fn open_document(path: [u8]) -> i32 = "bloodscent_open_document"; }
+
+/// What the window needs from the system.
+pub enum Errand { Open(str), Show(str), ChooseFolder }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, Shell, ui.desktop.DesktopSys, ui.desktop.Host = ui.desktop.Host.Live } {
+        let argv = std.os.args()
+        // The window reads documents in copies of itself, so a damaged file can't take it down.
+        if argv.len() > 0 && argv[0] == bloodscent.WORKER_VERB {
+            bloodscent.run_worker(argv.view_of()[1..argv.len()]) catch { _ => return 1 }
+            return 0
+        }
+        if argv.len() == 1 && argv[0] == CHOOSE_VERB { return print_chosen_folders() }
+        if argv.len() == 2 && argv[0] == SHOW_VERB {
+            ui.desktop.reveal_file(argv[1]) catch { _ => return 1 }
+            return 0
+        }
+        if argv.len() == 2 && argv[0] == OPEN_VERB { return if Shell.open_document(argv[1]) == 0 { 0 } else { 1 } }
+        let path = bloodscent.default_db() ?? { std.sys.Stdio.eprintln("bloodscent: no home folder found"); return 2 }
+        let exe = std.sys.Process.self_path() catch { _ => { std.sys.Stdio.eprintln("bloodscent: can't find its own program file"); return 2 } }
+        let asks: std.sync.Channel<bloodscent.Ask> = std.sync.Channel.new(0)
+        let news: std.sync.Channel<bloodscent.News> = std.sync.Channel.new(0)
+        let errands: std.sync.Channel<Errand> = std.sync.Channel.new(0)
+        let code = scope {
+            let engine = fork { bloodscent.run_engine(path, exe, asks, news) }
+            let helper = fork { run_errands(exe, errands, asks, news) }
+            let code = show(asks, news, errands)
+            // The engine stops after the files it is reading now.
+            std.sync.Channel.close(errands)
+            std.sync.Channel.close(asks)
+            std.tasks.Task.join_ok(move engine)
+            // The helper may be waiting for a folder dialog; that closes together with this program.
+            std.sys.Process.exit(code)
+            std.tasks.Task.join_ok(move helper)
+            code
+        }
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move news)
+        std.sync.Channel.release(move errands)
+        code
+    }
+}
+
+priv fn show(asks: std.sync.Channel<bloodscent.Ask>, news: std.sync.Channel<bloodscent.News>, errands: std.sync.Channel<Errand>) -> u8 needs { ui.WindowHost } {
+    let sh = ui.Window.open(1080.0, 720.0, TITLE, ui.tokens.Theme.Light, ui.SurfaceMode.Standard { min_w_pt: 720.0, min_h_pt: 400.0 })
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let scene = ui.Scene.new<Msg>(1080.0, 720.0)
+    let s = State {}
+    let panes = ui.key("root").child("panes")
+    let left = panes.child("files").child("body").child("list")
+    let right = panes.child("document").child("body").child("list")
+    ui.dispatch_with(mut scene, mut s, .Tick, draw, { mut s, move msg, move cmds => on(mut s, move msg, move cmds, asks, news, errands) })
+    // `Window.run_with`, plus reading and setting the scroll positions for the scroll bars.
+    let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16)
+    let done = false
+    defer { if !done { drv.abort(mut scene) } }
+    loop {
+        match move pump {
+            .Done => break
+            .Draw => {
+                s.left = bar_of(scene, left)
+                s.right = bar_of(scene, right)
+                draw(s, mut scene.draft)
+                let (d, p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16)
+                drv = move d
+                pump = move p
+            }
+            .On { msg } => {
+                let sink = on(mut s, move msg, ui.dispatch_prepare(mut scene), asks, news, errands)
+                ui.dispatch_enqueue(mut scene, move sink)
+                if s.goto_left is .Some(to) { scroll_to(mut scene, left, to); s.goto_left = .None }
+                if s.goto_right is .Some(to) { scroll_to(mut scene, right, to); s.goto_right = .None }
+                pump = drv.after_on(mut scene)
+            }
+        }
+    }
+    done = true
+    0
+}
+
+priv fn bar_of(scene: ui.Scene<Msg>, id: ui.Id) -> Bar {
+    let .Some(r) = scene.scroll_range_of(id) else { return Bar {} }
+    Bar { at: scene.scroll_of(id), most: r.most, view: r.height }
+}
+
+priv fn scroll_to(mut scene: ui.Scene<Msg>, id: ui.Id, to: f32) {
+    let b = bar_of(scene, id)
+    let _ = scene.eph.scroll_by(id, to - b.at, b.most, scene.now_ns)
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, asks: std.sync.Channel<bloodscent.Ask>, news: std.sync.Channel<bloodscent.News>, errands: std.sync.Channel<Errand>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Tick => {
+            s.ticks += 1
+            // The box exists from the first frame on.
+            if s.ticks == 2 { cmds.focus(ui.key("root").child("top").child("query")) }
+            while news.try_recv() is .Ok(n) { if hear(mut s, move n) { ask(mut s, asks) } }
+            let busy = s.answered < s.seq || s.reading is .Some || !s.ready
+            // Often enough for the scroll bars to follow the wheel.
+            cmds.after(std.time.millis(if busy || s.left.most > 0.0 || s.right.most > 0.0 { 30 } else { 250 }), .Tick)
+        },
+        .Typed(text) => { s.query = text; ask(mut s, asks) },
+        .Clear => { s.query = ""; s.hits = []; s.chosen = 0; s.shown = .None; ask(mut s, asks) },
+        .Pick(i) => choose(mut s, i),
+        .Step(by) => {
+            let to = s.chosen.to_i64() + by
+            if to >= 0 { choose(mut s, to.to_u64()) }
+        },
+        .Unfold(i) => { s.unfolded = if s.unfolded == .Some(i) { .None } else { .Some(i) } },
+        .Open => { if s.chosen < s.hits.len() { let _ = errands.try_send(.Open(s.hits[s.chosen].path.clone())) } },
+        .Show => { if s.chosen < s.hits.len() { let _ = errands.try_send(.Show(s.hits[s.chosen].path.clone())) } },
+        .ChooseFolder => { let _ = errands.try_send(.ChooseFolder) },
+        .Drag(pane, share) => {
+            let to = std.f32.min(1.0, std.f32.max(0.0, share))
+            if pane == .Files { s.goto_left = .Some(to * s.left.most) } else { s.goto_right = .Some(to * s.right.most) }
+        },
+    }
+    if wanted(mut s) is .Some(doc) { let _ = asks.try_send(.Look { seq: s.seq, text: s.query.clone(), doc }) }
+    move cmds
+}
+
+priv fn ask(mut s: State, asks: std.sync.Channel<bloodscent.Ask>) {
+    s.seq += 1
+    let _ = asks.try_send(.Find { seq: s.seq, text: s.query.clone(), limit: LIMIT })
+}
+
+/// Runs until `errands` is closed.
+priv fn run_errands(exe: str, errands: std.sync.Channel<Errand>, asks: std.sync.Channel<bloodscent.Ask>, news: std.sync.Channel<bloodscent.News>) needs { std.sys.Process } {
+    loop {
+        let errand = errands.recv() catch { std.sync.ChannelClosed { .. } => return }
+        let trouble = match move errand {
+            .Open(path) => if bloodscent.on_windows() && runs_when_opened(path) { show_file(exe, path) } else { open_file(exe, path) },
+            .Show(path) => show_file(exe, path),
+            .ChooseFolder => choose_folder(exe, asks),
+        }
+        if trouble is .Some(text) { let _ = news.try_send(.Trouble { text }) }
+    }
+}
+
+/// Shows the folder dialog and prints what was chosen, one JSON list.
+priv fn print_chosen_folders() -> u8 needs { std.sys.Stdio, ui.desktop.Host } {
+    let options = ui.desktop.OpenFileOptions { title: .Some("Choose a folder to search"), can_choose_files: false, can_choose_directories: true, allows_multiple: true }
+    let picked = ui.desktop.open_files(options) catch { _ => return 1 }
+    std.sys.Stdio.write_out(std.json.encode(picked ?? [])) catch { _ => return 1 }
+    0
+}
+
+/// Runs a copy of this program with `args` and returns its output; `None` when it failed.
+priv fn run_copy(exe: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(exe)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let outs = std.sys.run_capture_batch([cmd], 1) catch { _ => return .None }
+    if outs.len() != 1 || outs[0].spawn is .Some(_) || !(outs[0].status == std.sys.Exit.Code { code: 0 }) { return .None };
+    .Some(std.text.from_utf8_lossy(outs[0].stdout.view_of()))
+}
+
+priv fn choose_folder(exe: str, asks: std.sync.Channel<bloodscent.Ask>) -> Option<str> needs { std.sys.Process } {
+    let .Some(out) = run_copy(exe, [CHOOSE_VERB]) else { return .Some("The folder dialog isn't available here. Use: bloodscent index FOLDER") }
+    let list: Vec<str> = std.json.decode<Vec<str>>(out) catch { _ => return .Some("The folder dialog gave no usable answer") }
+    for f in list { let _ = asks.try_send(.Add { folder: f.clone() }) };
+    .None
+}
+
+/// Opens the file with the program the system uses for its kind.
+priv fn open_file(exe: str, path: str) -> Option<str> needs { std.sys.Process } {
+    if bloodscent.on_windows() { launch(exe, [OPEN_VERB, path.clone()]) } else { launch("xdg-open", [path.clone()]) }
+}
+
+priv fn show_file(exe: str, path: str) -> Option<str> needs { std.sys.Process } {
+    launch(exe, [SHOW_VERB, path.clone()])
+}
+
+/// Starts a program and lets go of it. Windows would otherwise close it, and the document it opened,
+/// together with this one.
+priv fn launch(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { kind, .. } => return .Some("Could not start $program: $kind") }
+    match move (std.sys.IoChild.detach(move child)) {
+        .Ok(_) => .None,
+        .Err(e) => { let std.sys.IoDetachError { child, error: _ } = move e; std.sys.IoChild.abort(move child); .Some("Could not start $program") },
+    }
+}

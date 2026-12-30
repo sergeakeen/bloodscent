@@ -1,0 +1,19 @@
+/// Private full-text search for the documents in your folders.
+///
+/// `caps` has no `.Net`: the compiler refuses any code here, or in a dependency, that opens a
+/// network connection.
+Package {
+    name: "bloodscent"
+    version: "0.6.0"
+    entry: "bloodscent.main"
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "mcp", source: .Blood }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "pdf", source: .Blood }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+    ]
+}
