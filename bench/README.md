@@ -21,7 +21,7 @@ bloodscent's search engine as its window uses it, [Tantivy](https://github.com/q
 - bloodscent works out the best files for common words when it makes the index, so a single common word is mostly looked up. The others calculate.
 - bloodscent ranks by passages, the others by whole files, so the order of results differs. The number of files must be the same as in FTS5; `bench.py` fails if it isn't.
 - Half-typed words are not yet a fair comparison: FTS5 runs without its optional prefix index, and Tantivy runs a regular expression and doesn't rank.
-- bloodscent answers phrases from SQLite, not from its word index, and misses those that run over the border between two passages.
+- bloodscent misses phrases that run over the border between two passages; `bench.py` says how many.
 - Tantivy's word endings (Snowball) differ a little from the others' (Porter).
 - bloodscent's time for building includes finding and reading the files.
 

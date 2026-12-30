@@ -55,7 +55,7 @@ priv fn refresh(path: str, calls: std.sync.Channel<bool>, mut called: u64) -> u6
     }
     let t0 = std.perf.now_ns()
     // When it can't be made, trying again must not take up all the time.
-    if !finish_check(path, { || still_open(calls, mut called) })? { ms += (std.perf.now_ns() - t0) / 1_000_000 }
+    if !finish_check(path, { _ => still_open(calls, mut called) })? { ms += (std.perf.now_ns() - t0) / 1_000_000 }
     ms
 }
 

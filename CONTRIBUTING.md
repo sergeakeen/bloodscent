@@ -28,7 +28,7 @@ blood test --engine vm bloodscent.window
 blood lint                                  # a few known warnings remain
 ```
 
-`./build-windows.sh` makes the Windows programs on Linux and also needs Zig 0.17 (`ZIG=/path/to/zig`). Don't run other `blood` commands meanwhile: both use the same store, and the build stops.
+`./build-windows.sh` makes the Windows programs on Linux and also needs Zig 0.17 (`ZIG=/path/to/zig`) and Python 3. Don't run other `blood` commands meanwhile: both use the same store, and the build stops.
 
 ## The source
 
@@ -39,7 +39,7 @@ blood lint                                  # a few known warnings remain
 | `index`, `keep`, `paths` | folders, the database, changes |
 | `reader`, `extract`, `pdf_*`, `docx`, `office`, `mail` | from files to text |
 | `passages`, `query`, `search`, `grep` | passages, typed searches, answers |
-| `words`, `lookup`, `stem` | the word file and searching it |
+| `words`, `merge`, `lookup`, `stem` | the word file and searching it |
 
 [docs/how-it-works.md](docs/how-it-works.md) explains how they fit together.
 
@@ -59,6 +59,7 @@ python3 dev/life.py                         # a killed reader, updates, deleted 
 python3 dev/engine.py                       # the window's engine
 python3 dev/words.py small                  # word file against full-text table;
 python3 dev/words.py large                  #   two halves
+python3 dev/pieces.py                       # the large word file, killed while it is made; needs acc.db
 ```
 
 Run those that touch what you changed. On Windows, `bench/windows.ps1` tries the programs with made-up files.

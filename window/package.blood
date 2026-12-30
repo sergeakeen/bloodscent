@@ -2,18 +2,16 @@
 /// C code and the compiler can keep checking that it has no network access.
 Package {
     name: "bloodscent.window"
-    version: "0.6.0"
+    version: "0.7.0"
     entry: "bloodscent.window.main"
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
     deps: [
         Dep { name: "bloodscent", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
-        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
         Dep { name: "ui.tokens", source: .Blood }
     ]
     ffi: Ffi {
-        symbols: ["bloodscent_open_document"]
-        common: Link { c_sources: ["native/open.c"] }
-        windows: Link { libs: ["shell32", "ole32"] }
+        symbols: ["CoInitializeEx", "CoUninitialize", "CoCreateInstance", "CoTaskMemFree", "SHStrDupW", "ShellExecuteExW", "ILCreateFromPathW", "ILFree", "SHOpenFolderAndSelectItems", "@indirect"]
+        windows: Link { libs: ["shell32", "shlwapi", "ole32"] }
     }
 }

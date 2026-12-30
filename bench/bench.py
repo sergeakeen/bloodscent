@@ -119,13 +119,13 @@ def theirs(e):
 def speed():
     used = quiet(); q = json.load(open(W + '/queries.json')); facts = json.load(open(W + '/facts.json')); rounds = []; mem = {}
     # The window's engine also watches the folders; without any it only searches, like the other two.
-    c = sqlite3.connect(DB); c.execute('DELETE FROM roots'); c.commit(); c.close()
+    c = sqlite3.connect(DB); roots = c.execute('SELECT path FROM roots').fetchall(); c.execute('DELETE FROM roots'); c.commit(); c.close()
     try:
         for n in range(3):
             b, o1 = ours(); t, o2 = theirs('tantivy'); f, o3 = theirs('fts5'); rounds.append((b, t, f))
             for name, o in (('bloodscent', o1), ('tantivy', o2), ('fts5', o3)): mem[name] = max(mem.get(name, 0), int(re.search(r'VmHWM:\s*(\d+)', o)[1]) / 1024)
     finally:
-        c = sqlite3.connect(DB); c.execute('INSERT OR IGNORE INTO roots(path) VALUES (?)', (facts['folder'],)); c.commit(); c.close()
+        c = sqlite3.connect(DB); c.executemany('INSERT OR IGNORE INTO roots(path) VALUES (?)', roots); c.commit(); c.close()
     # Every query must have been answered by all of them, with as many files. A phrase over the border
     # between two of bloodscent's passages is not found there; other differences are faults.
     b, t, f = rounds[0]; wrong = [(x, b.get(x, ('none',))[0], f[x][0]) for c in CLASSES for x in q[c] if x not in b or (b[x][0] != f[x][0] if c != 'phrase' else b[x][0] > f[x][0])]
@@ -173,8 +173,9 @@ def check(seed):
     for p in every:
         try: s = open(p, encoding='utf-8', newline='').read()
         except (UnicodeDecodeError, OSError): continue
-        # bloodscent cuts text without spaces after 4,000 characters, so leave such files out.
-        if 0 < len(s) < 100_000 and not re.search(r'[\x00-\x08\x0b-\x1f\x7f\ufeff]', s.replace('\r\n', '\n')) and max(map(len, s.split()), default=0) < 1500: pool.append((os.path.basename(p), s))
+        # bloodscent cuts text without spaces after 4,000 characters, so leave such files out,
+        # and those with the word that only the anchor may have.
+        if 0 < len(s) < 100_000 and not re.search(r'[\x00-\x08\x0b-\x1f\x7f\ufeff]', s.replace('\r\n', '\n')) and max(map(len, s.split()), default=0) < 1500 and 'heliotrope' not in s.lower(): pool.append((os.path.basename(p), s))
         if len(pool) == 700: break
     write = lambda n, s: open(f'{F}/{n}', 'w', encoding='utf-8', newline='').write(s)
     for i, (n, s) in enumerate(pool[:500]): write(f'{i}_{n}', s)

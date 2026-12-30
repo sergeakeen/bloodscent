@@ -1,0 +1,113 @@
+/// The three things the window asks Windows for directly: the folder dialog, showing a file in its
+/// folder, and opening a document. Each runs in a copy of this program that ends right after.
+namespace bloodscent.window
+
+/// Pointers are plain numbers here: they come from Windows and only go back to it. The functions
+/// without a name are methods of COM objects, called by their address.
+pub extern service Windows {
+    fn co_start(reserved: u64, how: u32) -> i32 = "CoInitializeEx";
+    fn co_end() = "CoUninitialize";
+    fn co_create(@ptr class: [u8], outer: u64, context: u32, @ptr kind: [u8], mut out: u64) -> i32 = "CoCreateInstance";
+    fn free(p: u64) = "CoTaskMemFree";
+    fn copy_text(@ptr text: [u16], mut out: u64) -> i32 = "SHStrDupW";
+    fn execute(mut what: Execute) -> i32 = "ShellExecuteExW";
+    fn item_of(@ptr path: [u16]) -> u64 = "ILCreateFromPathW";
+    fn free_item(item: u64) = "ILFree";
+    fn show_item(item: u64, n: u32, items: u64, flags: u32) -> i32 = "SHOpenFolderAndSelectItems";
+    @indirect fn release(f: u64, this: u64) -> u32;
+    @indirect fn with_number(f: u64, this: u64, a: u32) -> i32;
+    @indirect fn with_pointer(f: u64, this: u64, a: u64) -> i32;
+    @indirect fn with_text(f: u64, this: u64, @ptr text: [u16]) -> i32;
+    @indirect fn get_number(f: u64, this: u64, mut out: u32) -> i32;
+    @indirect fn get_pointer(f: u64, this: u64, mut out: u64) -> i32;
+    @indirect fn get_nth(f: u64, this: u64, n: u32, mut out: u64) -> i32;
+}
+
+/// `SHELLEXECUTEINFOW`.
+@repr(C) @derive(Copy)
+pub struct Execute {
+    pub size: u32, pub mask: u32, pub owner: u64, pub verb: u64, pub file: u64, pub args: u64, pub dir: u64
+    pub show: i32, pub instance: u64, pub item: u64, pub class: u64, pub class_key: u64, pub hot_key: u32
+    pub icon: u64, pub process: u64
+}
+
+/// `CLSID_FileOpenDialog` and `IID_IFileOpenDialog`, as they are in memory.
+priv const DIALOG: [u8; 16] = [0x9C, 0x5A, 0x1C, 0xDC, 0x8A, 0xE8, 0xDE, 0x4D, 0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7]
+priv const DIALOG_KIND: [u8; 16] = [0x88, 0x72, 0x7C, 0xD5, 0xAD, 0xD4, 0x68, 0x47, 0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60]
+
+/// Pick folders that are really on a disk or network, also several, and leave the current folder alone.
+priv const PICK: u32 = 0x20 | 0x40 | 0x200 | 0x800 | 0x8
+priv const CANCELLED: i32 = -2147023673
+
+/// The address of method `n` of a COM object, counted from 0 in the order of its header file.
+priv fn method(this: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(this).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(n)
+}
+
+/// Text from Windows, which this frees.
+priv fn text_at(p: u64) -> str needs { std.Unsafe, Windows } {
+    let units: Vec<u16> = []
+    let from = std.ffi.Ptr.from_raw<u16>(p)
+    while units.len() < 32_768 {
+        let u = from.read_at(units.len())
+        if u == 0 { break }
+        units.push(u)
+    }
+    Windows.free(p)
+    std.sys.utf16_to_utf8(units) catch { _ => "" }
+}
+
+/// Shows the folder dialog; `.None` when there is no such dialog, an empty list when it was closed.
+pub fn pick_folders(title: str) -> Option<Vec<str>> needs { std.Unsafe, Windows } {
+    // One thread, no old DDE.
+    if Windows.co_start(0, 6) < 0 { return .None }
+    defer Windows.co_end()
+    let dialog: u64 = 0
+    if Windows.co_create(DIALOG, 0, 1, DIALOG_KIND, mut dialog) < 0 || dialog == 0 { return .None }
+    defer { let _ = Windows.release(method(dialog, 2), dialog) }
+    let options: u32 = 0
+    if Windows.get_number(method(dialog, 10), dialog, mut options) < 0 || Windows.with_number(method(dialog, 9), dialog, options | PICK) < 0 { return .None }
+    let _ = Windows.with_text(method(dialog, 17), dialog, std.sys.utf8_to_utf16_nul(title).view_of())
+    let shown = Windows.with_pointer(method(dialog, 3), dialog, 0)
+    if shown == CANCELLED { return .Some([]) }
+    let list: u64 = 0
+    if shown < 0 || Windows.get_pointer(method(dialog, 27), dialog, mut list) < 0 || list == 0 { return .None }
+    defer { let _ = Windows.release(method(list, 2), list) }
+    let n: u32 = 0
+    if Windows.get_number(method(list, 7), list, mut n) < 0 { return .None }
+    let out: Vec<str> = []
+    for i in 0..n {
+        let item: u64 = 0
+        if Windows.get_nth(method(list, 8), list, i, mut item) < 0 || item == 0 { continue }
+        let name: u64 = 0
+        // The path in the file system.
+        if Windows.get_nth(method(item, 5), item, 0x8005_8000, mut name) >= 0 && name != 0 { let path = text_at(name); if !path.is_empty() { out.push(path) } }
+        let _ = Windows.release(method(item, 2), item)
+    };
+    .Some(out)
+}
+
+/// Opens the file's folder with the file selected.
+pub fn reveal(path: str) -> bool needs { Windows } {
+    if Windows.co_start(0, 6) < 0 { return false }
+    defer Windows.co_end()
+    let item = Windows.item_of(std.sys.utf8_to_utf16_nul(path).view_of())
+    if item == 0 { return false }
+    let ok = Windows.show_item(item, 0, 0, 0) >= 0
+    Windows.free_item(item)
+    ok
+}
+
+/// Opens a document with the program Windows uses for its kind.
+pub fn open_document(path: str) -> bool needs { Windows } {
+    if Windows.co_start(0, 6) < 0 { return false }
+    defer Windows.co_end()
+    let file: u64 = 0
+    if Windows.copy_text(std.sys.utf8_to_utf16_nul(path).view_of(), mut file) < 0 { return false }
+    // Waits for the hand-over, because this process ends right after; shown as a normal window.
+    let what = Execute { size: 112, mask: 0x100, owner: 0, verb: 0, file, args: 0, dir: 0, show: 1, instance: 0, item: 0, class: 0, class_key: 0, hot_key: 0, icon: 0, process: 0 }
+    let ok = Windows.execute(mut what) != 0
+    Windows.free(file)
+    ok
+}

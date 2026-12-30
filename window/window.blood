@@ -5,6 +5,9 @@ priv const LIMIT: u64 = 200
 priv const SIDE: f32 = 330.0
 priv const ROW: f32 = 58.0
 
+/// The buttons for kinds of files: the label and what `type:` calls them.
+pub const KINDS: [(str, str); 8] = [("All", ""), ("PDF", "pdf"), ("Word", "docx"), ("Excel", "xlsx"), ("PowerPoint", "pptx"), ("Email", "email"), ("Web pages", "html"), ("Text and code", "text")]
+
 pub enum Msg {
     Tick
     Typed(str)
@@ -15,6 +18,15 @@ pub enum Msg {
     Show
     ChooseFolder
     Clear
+    /// Show the settings, or go back to the search.
+    Settings(bool)
+    /// Only files of this kind, a place in `KINDS`.
+    Only(u64)
+    /// Take a folder out of the index: asked for, and confirmed.
+    AskRemove(u64)
+    Remove(u64)
+    Keep
+    ShowIndex
     /// Scroll a pane so that this share of it is above the view.
     Drag(Pane, f32)
 }
@@ -49,11 +61,35 @@ pub struct State {
     pub last: str = ""
     pub trouble: str = ""
     pub ticks: u64 = 0
+    pub kind: u64 = 0
+    pub settings: bool = false
+    /// The folder that is about to be taken out.
+    pub removing: Option<u64> = .None
+    /// How much of the word file is made, in per cent.
+    pub making: Option<u64> = .None
+    pub index_path: str = ""
+    pub index_bytes: u64 = 0
+    pub unread: u64 = 0
     pub left: Bar = Bar {}
     pub right: Bar = Bar {}
     /// Scroll positions to set before the next frame.
     pub goto_left: Option<f32> = .None
     pub goto_right: Option<f32> = .None
+}
+
+/// What to search for: the typed text, and the chosen kind as a filter.
+pub fn request(s: State) -> str {
+    if s.kind == 0 { return s.query.clone() }
+    "type:${KINDS[s.kind].1} ${s.query}"
+}
+
+priv fn asking(s: State) -> bool { !request(s).trim().is_empty() }
+
+/// Bytes for people: `1.6 GB`, `381 MB`.
+pub fn size_text(bytes: u64) -> str {
+    if bytes >= 1_000_000_000 { return "${bytes / 1_000_000_000}.${bytes % 1_000_000_000 / 100_000_000} GB" }
+    if bytes >= 1_000_000 { return "${bytes / 1_000_000} MB" }
+    "${(bytes + 999) / 1000} KB"
 }
 
 /// Takes in what the engine says. Returns whether the shown search should be repeated.
@@ -79,14 +115,17 @@ pub fn hear(mut s: State, move news: bloodscent.News) -> bool {
         .Reading { done, total } => { s.reading = .Some((done, total)); s.ready = true; false },
         .Current { files, folders, read, removed, ms } => {
             s.files = files
+            if folders != s.folders { s.removing = .None }
             s.folders = folders
             s.reading = .None
             s.ready = true
             s.trouble = ""
             if read > 0 { s.last = "Last read ${count(read, "file")} in ${bloodscent.duration(ms)}" }
-            read + removed > 0 && !s.query.trim().is_empty()
+            read + removed > 0 && asking(s)
         },
-        .Renewed => !s.query.trim().is_empty(),
+        .Renewed => asking(s),
+        .Making { percent } => { s.making = if percent >= 100 { .None } else { .Some(percent) }; false },
+        .About { path, bytes, unread } => { s.index_path = path; s.index_bytes = bytes; s.unread = unread; false },
         // Not `ready`: which folders there are isn't known yet.
         .Trouble { text } => { s.trouble = text; s.reading = .None; false },
     }
@@ -122,6 +161,7 @@ pub fn status_line(s: State) -> str {
     if !s.ready { return "Checking your folders" }
     if s.folders.len() == 0 { return "No folders yet" }
     let place = if s.folders.len() == 1 { s.folders[0].clone() } else { "${s.folders.len()} folders" }
+    if s.making is .Some(p) { return "${count(s.files, "file")} in $place. Preparing fast search: $p%. You can close the window, it goes on next time." }
     let last = if s.last.is_empty() { "" } else { ". ${s.last}" };
     "${count(s.files, "file")} in $place, up to date$last"
 }
@@ -166,15 +206,17 @@ priv fn font(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.St
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let k = look()
     v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(k.side) }) }) { mut v =>
-        v.key(ui.KeyIn.Escape, ui.Mods {}, .Clear)
-        if s.hits.len() > 0 {
+        v.key(ui.KeyIn.Escape, ui.Mods {}, if s.settings { .Settings(false) } else { .Clear })
+        if s.hits.len() > 0 && !s.settings {
             v.key(ui.KeyIn.Enter, ui.Mods {}, .Open)
             v.key(ui.KeyIn.Down, ui.Mods {}, .Step(1))
             v.key(ui.KeyIn.Up, ui.Mods {}, .Step(-1))
         }
         search_bar(s, k, mut v)
         rule(mut v, "r1", k)
-        if s.ready && s.folders.len() == 0 && s.reading is .None { welcome(k, mut v) } else {
+        if s.settings { settings(s, k, mut v) } else if s.ready && s.folders.len() == 0 && s.reading is .None { welcome(k, mut v) } else {
+            kinds(s, k, mut v)
+            rule(mut v, "r3", k)
             v.row("panes", ui.Box { h: .Fill }) { mut v =>
                 files(s, k, mut v)
                 v.rect("divide", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(k.line) }) })
@@ -198,7 +240,57 @@ priv fn search_bar(s: State, k: Look, mut v: ui.View<Msg>) {
     })
     v.row("top", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
         v.field("query", "Search your documents", s.query, ui.FieldSpec { h: .Fixed { pt: 40.0 }, style: field }, { move t => .Typed(t) })
+        button(mut v, "settings", if s.settings { "Back" } else { "Settings" }, .Settings(!s.settings), k)
         button(mut v, "add", "Add folder", .ChooseFolder, k)
+    }
+}
+
+priv fn kinds(s: State, k: Look, mut v: ui.View<Msg>) {
+    v.row("kinds", ui.Box { gap: 6.0, align: .Center, pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0 } }) { mut v =>
+        for i in 0..KINDS.len {
+            let on = i == s.kind
+            let st = v.style(ui.Style {
+                pad: ui.Insets.xy(10.0, 4.0), radius: 12.0, color: .Some(if on { k.page } else { k.ink }), bg: .Some(if on { k.action } else { k.side })
+                hover_bg: .Some(if on { k.action } else { k.hover }), pressed_bg: .Some(k.chosen), font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+            })
+            v.button_styled("k$i", KINDS[i].0, st, .Only(i))
+        }
+    }
+}
+
+priv fn settings(s: State, k: Look, mut v: ui.View<Msg>) {
+    let title = font(mut v, 17.0, ui.FACE_SEMIBOLD, k.ink)
+    let text = font(mut v, 14.0, ui.FACE_REGULAR, k.ink)
+    let soft = font(mut v, 13.0, ui.FACE_REGULAR, k.soft)
+    let page = v.style(ui.Style { bg: .Some(k.page) })
+    let width = v.width() - 48.0
+    v.scroll("settings-page", ui.Box { h: .Fill, gap: 8.0, style: page, pad: ui.Insets.xy(24.0, 20.0) }) { mut v =>
+        v.text("folders", "Folders", title)
+        v.text("about-folders", "bloodscent searches these. Removing one takes it out of the index; your documents are never changed.", soft)
+        if s.folders.len() == 0 { v.text("none", if s.ready { "No folders yet" } else { "Looking" }, text) }
+        for i in 0..s.folders.len() {
+            v.row_ix(i, ui.Box { h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center }) { mut v =>
+                v.text("path", shorten(mut v, s.folders[i], ui.Font.sized(14.0, ui.FACE_REGULAR), width - 330.0, true), text)
+                v.space()
+                if s.removing == .Some(i) {
+                    v.text("sure", "Take it out?", soft)
+                    button(mut v, "yes", "Remove", .Remove(i), k)
+                    button(mut v, "no", "Keep", .Keep, k)
+                } else { button(mut v, "remove", "Remove", .AskRemove(i), k) }
+            }
+        }
+        v.spacer("s1", .Fill, .Fixed { pt: 14.0 })
+        v.text("index", "Index", title)
+        v.row("where", ui.Box { h: .Fixed { pt: 38.0 }, gap: 8.0, align: .Center }) { mut v =>
+            v.text("path", if s.index_path.is_empty() { "Looking" } else { shorten(mut v, s.index_path, ui.Font.sized(14.0, ui.FACE_REGULAR), width - 180.0, true) }, text)
+            v.space()
+            button(mut v, "show-index", "Show in folder", .ShowIndex, k)
+        }
+        v.text("size", "Size on the disk: ${size_text(s.index_bytes)}", text)
+        v.text("files", "${count(s.files, "file")}${if s.unread > 0 { ", ${s.unread} of them without searchable text" } else { "" }}", text)
+        v.text("fast", if s.making is .Some(p) { "Fast search: being prepared, $p%" } else if s.reading is .Some(_) { "Fast search: follows when all files are read" } else if s.ready { "Fast search: ready" } else { "Fast search: checking" }, text)
+        v.spacer("s2", .Fill, .Fixed { pt: 6.0 })
+        v.text("private", "The index holds the text of your documents and stays on this computer. Files with secrets, such as .env and credentials.json, are left out.", soft)
     }
 }
 
@@ -242,7 +334,7 @@ priv fn scroll_bar(mut v: ui.View<Msg>, pane: Pane, b: Bar, k: Look) {
 priv fn files(s: State, k: Look, mut v: ui.View<Msg>) {
     let soft = font(mut v, 12.5, ui.FACE_REGULAR, k.soft)
     v.col("files", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill }) { mut v =>
-        let head = if s.query.trim().is_empty() { "" }
+        let head = if !asking(s) { "" }
             else if !s.problem.is_empty() { s.problem.clone() }
             else if s.hits.len() == 0 { if s.answered == s.seq { "Nothing found" } else { "Searching" } }
             else if !s.complete { "No file has every word. The closest:" }
@@ -289,7 +381,7 @@ priv fn document(s: State, k: Look, mut v: ui.View<Msg>) {
     let page = v.style(ui.Style { bg: .Some(k.page) })
     v.col("document", ui.Box { h: .Fill, style: page }) { mut v =>
         if s.chosen >= s.hits.len() {
-            let hint = if s.query.trim().is_empty() { "Type a word, a \"phrase\", or a filter such as type:pdf or after:2025-03" } else { "" }
+            let hint = if !asking(s) { "Type a word, a \"phrase\", or a filter such as type:pdf or after:2025-03" } else { "" }
             v.col("hint", ui.Box { pad: ui.Insets.all(24.0) }) { mut v => v.text("t", hint, soft) }
             return
         }

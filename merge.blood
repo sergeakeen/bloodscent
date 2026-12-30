@@ -1,0 +1,317 @@
+/// Makes the large word file out of smaller ones: pieces with the words of new text, and the large
+/// file from before. No document is read for it, and the new file goes to the disk as it is made, so
+/// it takes little memory however many documents there are.
+namespace bloodscent
+
+/// One of the files that go into a new one.
+priv struct Part {
+    priv side: Side
+    /// Where its documents begin, and one more at the end.
+    priv first: Vec<u32>
+    /// Where they begin in the new file; NONE for those that are left out.
+    priv to: Vec<u32>
+}
+
+/// The passages of one word in the new file, how often it is in each and, when asked for, the bytes
+/// that say where.
+priv struct Gathered { priv ps: Vec<u32>, priv fs: Vec<u32>, priv bytes: Vec<u8>, priv at: Vec<u32>, priv n: Vec<u32>, priv ordered: bool }
+
+/// The new file: what isn't written yet, and how many bytes are.
+priv struct Output { priv buf: Vec<u8>, priv done: u64 }
+
+priv const WRITE_AT: u64 = 1_000_000
+/// Places in the file are `u32`.
+priv const LONGEST: u64 = 4_200_000_000
+
+@inline
+priv fn Output.at(o: Output) -> u64 { o.done + o.buf.len() }
+
+priv fn Output.write(mut o: Output, fd: std.os.Fd, least: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if o.buf.len() <= least { return }
+    std.sys.Fs.write_all(fd, o.buf.view_of())?
+    o.done += o.buf.len()
+    o.buf.clear()
+}
+
+priv fn close_maps(move maps: Vec<std.ReadMap>) { std.Vec.drain_with<std.ReadMap>(move maps, |move m: std.ReadMap| { std.ReadMap.close(move m) catch { _ => {} } }) }
+
+/// Writes the documents of `maps` that aren't in `skip` into a new `file`, in the order of their
+/// numbers. No document may be in two of them. `false` when `on_step` says stop or it gets too long;
+/// what is there of the file is then useless.
+priv fn merge_words(file: str, maps: Vec<std.ReadMap>, skip: Vec<Vec<bool>>, on_step: (u64) -> bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parts: Vec<Part> = []
+    let docs: Vec<(u32, u32, u32)> = []
+    for k in 0..maps.len() {
+        let d = maps[k].view_of()
+        let Some(side) = side_of(d) else { return false }
+        let first: Vec<u32> = []
+        for i in 0..side.docs + 1 { first.push(num_at(d, side.at[P_FIRST] + i * 4)) }
+        for i in 0..side.docs { if !skip[k][i] { docs.push((num_at(d, side.at[P_IDS] + i * 4), k.to_u32(), i.to_u32())) } }
+        parts.push(Part { side, first, to: Vec.filled<u32>(side.docs, NONE) })
+    }
+    if docs.len() == 0 { return false }
+    docs.sort_by_key { x => x.0 }
+    let ids: Vec<u32> = []
+    let first: Vec<u32> = []
+    let size: Vec<u32> = []
+    let tokens: u64 = 0
+    for x in docs {
+        let k = x.1.to_u64()
+        let i = x.2.to_u64()
+        ids.push(x.0)
+        first.push(size.len().to_u32())
+        parts[k].to[i] = size.len().to_u32()
+        let d = maps[k].view_of()
+        for p in parts[k].first[i].to_u64()..parts[k].first[i + 1].to_u64() { let n = num_at(d, parts[k].side.at[P_SIZE] + p * 4); size.push(n); tokens += n.to_u64() }
+    }
+    docs = []
+    first.push(size.len().to_u32())
+    let fd = std.sys.Fs.open(file, .CreateNew)?
+    // The best files of common words are made with the lists but come after them.
+    let aside = "$file-tops"
+    let tops = std.sys.Fs.open(aside, .CreateNew) catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+    let whole = write_merged(fd, tops, aside, maps, parts, ids, first, size, tokens, on_step) catch { e => { std.sys.Fs.close_quiet(move fd); std.sys.Fs.close_quiet(move tops); std.sys.Fs.remove(aside) catch { _ => {} }; fail e } }
+    std.sys.Fs.close_quiet(move tops)
+    std.sys.Fs.remove(aside) catch { _ => {} }
+    std.sys.Fs.close(move fd)?
+    whole
+}
+
+priv fn write_merged(fd: std.os.Fd, tops_fd: std.os.Fd, aside: str, maps: Vec<std.ReadMap>, parts: Vec<Part>, ids: Vec<u32>, first: Vec<u32>, size: Vec<u32>, tokens: u64, on_step: (u64) -> bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let avg = tokens.to_f64() / size.len().to_f64()
+    let zero = HEAD * 4
+    let out = Output { buf: Vec.filled<u8>(zero, 0), done: 0 }
+    let tops = Output { buf: [], done: 0 }
+    let ntops: u32 = 0
+    // The words: their letters, how many passages have them, and which entries of which files they are.
+    let toff: Vec<u32> = [0]
+    let tblob: Vec<u8> = []
+    let tcount: Vec<u32> = []
+    let tpost: Vec<u32> = []
+    let ttop: Vec<u32> = []
+    let refs: Vec<u64> = []
+    let from: Vec<u32> = [0]
+    let g = Gathered { ps: [], fs: [], bytes: [], at: [], n: [], ordered: true }
+    let cur = Vec.filled<u64>(parts.len(), 0)
+    let steps: u64 = 0
+    let every: u64 = 1
+    for p in parts { every += p.side.words }
+    loop {
+        // The next word: the lowest that any file has.
+        let low = parts.len()
+        for k in 0..parts.len() {
+            if cur[k] >= parts[k].side.words { continue }
+            if low == parts.len() || std.bytes.cmp(word_of(maps, parts, k, cur[k]), word_of(maps, parts, low, cur[low])) is .Less { low = k }
+        }
+        if low == parts.len() { break }
+        let word = word_of(maps, parts, low, cur[low])
+        for k in low..parts.len() {
+            if cur[k] < parts[k].side.words && (k == low || std.bytes.cmp(word_of(maps, parts, k, cur[k]), word) is .Equal) { refs.push((k << 32) | cur[k]); cur[k] += 1 }
+        }
+        let begin = from[from.len() - 1].to_u64()
+        gather_parts(maps, parts, refs[begin..refs.len()], false, mut g)
+        steps += g.ps.len() + 50
+        if steps > 2_000_000 { steps = 0; if !on_step(70 + std.num.min<u64>(15, refs.len() * 15 / every)) { return false } }
+        // Only documents that are left out had it.
+        if g.ps.len() == 0 { refs.truncate(begin); continue }
+        from.push(refs.len().to_u32())
+        tblob.push_bytes(word)
+        toff.push(tblob.len().to_u32())
+        tcount.push(g.ps.len().to_u32())
+        tpost.push((out.at() - zero).to_u32())
+        if g.ps.len() <= COMMON_WORD {
+            ttop.push(NONE)
+            let last: u32 = 0
+            for i in 0..g.ps.len() { push_posting(mut out.buf, g.ps[i] - last, g.fs[i]); last = g.ps[i] }
+        } else {
+            push_tops(first.view_of(), size.view_of(), g.ps.view_of(), g.fs.view_of(), avg, mut tops.buf)
+            push_common(first.view_of(), size.view_of(), g.ps.view_of(), g.fs.view_of(), avg, mut out.buf)
+            ttop.push(ntops)
+            ntops += 1
+            tops.write(tops_fd, WRITE_AT)?
+        }
+        out.write(fd, WRITE_AT)?
+        if out.at() > LONGEST { return false }
+    }
+    let nt = tcount.len()
+    tpost.push((out.at() - zero).to_u32())
+    let pblob: Vec<u8> = []
+    let poff: Vec<u32> = [0]
+    let ppost: Vec<u32> = [(out.at() - zero).to_u32()]
+    let ptop: Vec<u32> = []
+    let pcount: Vec<u32> = []
+    // Words before each one, to know how much a beginning adds up to.
+    let sum: Vec<u64> = [0]
+    for i in 0..nt { sum.push(sum[i] + tcount[i].to_u64()) }
+    // Sorted by length first and then by letters.
+    let sums = new_sums(size.len())
+    let ps: Vec<u32> = []
+    let fs: Vec<u32> = []
+    for chars in 2..16u64 {
+        let a: u64 = 0
+        while a < nt {
+            let cut = char_cut(tblob[toff[a].to_u64()..toff[a + 1].to_u64()], chars)
+            if cut == 0 { a += 1; continue }
+            let key = tblob[toff[a].to_u64()..toff[a].to_u64() + cut]
+            let b = a + 1
+            while b < nt && begins(tblob[toff[b].to_u64()..toff[b + 1].to_u64()], key) { b += 1 }
+            if b - a > 1 && sum[b] - sum[a] > COMMON_START {
+                for i in a..b { gather_parts(maps, parts, refs[from[i].to_u64()..from[i + 1].to_u64()], false, mut g); sums.add_passages(g.ps.view_of(), g.fs.view_of()) }
+                ps.clear()
+                fs.clear()
+                sums.take(mut ps, mut fs)
+                push_tops(first.view_of(), size.view_of(), ps.view_of(), fs.view_of(), avg, mut tops.buf)
+                push_common(first.view_of(), size.view_of(), ps.view_of(), fs.view_of(), avg, mut out.buf)
+                ptop.push(ntops)
+                ntops += 1
+                pcount.push(ps.len().to_u32())
+                ppost.push((out.at() - zero).to_u32())
+                pblob.push_bytes(key)
+                poff.push(pblob.len().to_u32())
+                tops.write(tops_fd, WRITE_AT)?
+                out.write(fd, WRITE_AT)?
+                if out.at() > LONGEST || !on_step(85 + chars / 4) { return false }
+            }
+            a = b
+        }
+    }
+    let head: Vec<u8> = Vec.filled<u8>(zero, 0)
+    head.put_u32_le(4, ids.len().to_u32())
+    head.put_u32_le(8, size.len().to_u32())
+    head.put_u32_le(12, nt.to_u32())
+    head.put_u32_le(16, ptop.len().to_u32())
+    head.put_u32_le(20, (tokens & 0xffff_ffff).to_u32())
+    head.put_u32_le(24, (tokens >> 32).to_u32())
+    head.put_u32_le(32, zero.to_u32())
+    let part: u64 = 1
+    for v in [ids.view_of(), first.view_of(), size.view_of(), toff.view_of(), tpost.view_of(), tcount.view_of(), ttop.view_of(), poff.view_of(), ppost.view_of(), pcount.view_of(), ptop.view_of()] {
+        head.put_u32_le(32 + part * 4, out.at().to_u32())
+        part += 1
+        for x in v { out.buf.push_u32_le(x) }
+        out.write(fd, WRITE_AT)?
+    }
+    head.put_u32_le(32 + part * 4, out.at().to_u32())
+    if tops.done > 0 {
+        out.write(fd, 0)?
+        let all = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(aside))?
+        let copied = try { std.sys.Fs.write_all(fd, all.view_of())?; true } catch { _ => false }
+        std.ReadMap.close(move all) catch { _ => {} }
+        if !copied { return false }
+        out.done += tops.done
+    }
+    out.buf.push_bytes(tops.buf)
+    for b in [tblob.view_of(), pblob.view_of()] { part += 1; head.put_u32_le(32 + part * 4, out.at().to_u32()); out.buf.push_bytes(b) }
+    // Where the words are; for common ones after the bytes each document takes.
+    part += 1
+    let spots_at = out.at()
+    head.put_u32_le(32 + part * 4, spots_at.to_u32())
+    let qpost: Vec<u32> = []
+    let sizes: Vec<u8> = []
+    for i in 0..nt {
+        qpost.push((out.at() - spots_at).to_u32())
+        gather_parts(maps, parts, refs[from[i].to_u64()..from[i + 1].to_u64()], true, mut g)
+        if ttop[i] != NONE {
+            sizes.clear()
+            let doc: u64 = 0
+            let k: u64 = 0
+            while k < g.ps.len() {
+                doc += place_of(first[doc..first.len()], g.ps[k] + 1) - 1
+                let n: u32 = 0
+                while k < g.ps.len() && g.ps[k] < first[doc + 1] { n += g.n[k]; k += 1 }
+                push_num(mut sizes, n)
+            }
+            push_num(mut out.buf, sizes.len().to_u32())
+            out.buf.push_bytes(sizes)
+        }
+        if g.ordered { out.buf.push_bytes(g.bytes) } else { for k in 0..g.ps.len() { out.buf.push_bytes(g.bytes[g.at[k].to_u64()..(g.at[k] + g.n[k]).to_u64()]) } }
+        out.write(fd, WRITE_AT)?
+        steps += g.ps.len() + 50
+        if steps > 2_000_000 { steps = 0; if out.at() > LONGEST || !on_step(89 + i * 10 / nt) { return false } }
+    }
+    qpost.push((out.at() - spots_at).to_u32())
+    head.put_u32_le(36 + part * 4, out.at().to_u32())
+    for x in qpost { out.buf.push_u32_le(x) }
+    head.put_u32_le(40 + part * 4, out.at().to_u32())
+    if out.at() > LONGEST { return false }
+    out.write(fd, 0)?
+    std.sys.Fs.sync(fd, .Ordered)?
+    // Last, so that a file cut short doesn't look like one.
+    head.put_u32_le(0, WORDS_MAGIC)
+    std.sys.Fs.write_at(fd, 0, head.view_of())? == zero
+}
+
+@inline
+priv fn word_of(maps: Vec<std.ReadMap>, parts: Vec<Part>, k: u64, i: u64) -> [u8] from { maps } { name_in(maps[k].view_of(), parts[k].side.at[P_TOFF], parts[k].side.at[P_TBLOB], i) }
+
+/// Collects the lists of one word: `refs` has the number of the file and of the word in it.
+priv fn gather_parts(maps: Vec<std.ReadMap>, parts: Vec<Part>, refs: [u64], places: bool, mut g: Gathered) {
+    g.ps.clear(); g.fs.clear(); g.bytes.clear(); g.at.clear(); g.n.clear()
+    g.ordered = true
+    for r in refs {
+        let k = r >> 32
+        let i = r & 0xffff_ffff
+        let d = maps[k].view_of()
+        let s = parts[k].side
+        let list = d[s.at[P_LISTS] + num_at(d, s.at[P_TPOST] + i * 4).to_u64()..s.at[P_LISTS] + num_at(d, s.at[P_TPOST] + i * 4 + 4).to_u64()]
+        let spots = if places { d[s.at[P_SPOTS] + num_at(d, s.at[P_QPOST] + i * 4).to_u64()..s.at[P_SPOTS] + num_at(d, s.at[P_QPOST] + i * 4 + 4).to_u64()] } else { d[0..0] }
+        let begin = g.ps.len()
+        let x: u64 = 0
+        let y: u64 = 0
+        if num_at(d, s.at[P_TTOP] + i * 4) == NONE { gather_list(parts[k], list, spots, 0, 0, places, mut g) } else {
+            let docs = read_num(list, mut x)
+            let body = read_num(list, mut x).to_u64()
+            body += x
+            let place: u64 = 0
+            if places { place = read_num(spots, mut y).to_u64(); place += y }
+            let doc: u64 = 0
+            for _i in 0..docs {
+                doc += read_num(list, mut x).to_u64()
+                let n = read_num(list, mut x).to_u64()
+                x += 1
+                let m = if places { read_num(spots, mut y).to_u64() } else { 0 }
+                if parts[k].to[doc] != NONE { gather_list(parts[k], list[body..body + n], if places { spots[place..place + m] } else { spots }, parts[k].first[doc], doc, places, mut g) }
+                body += n
+                place += m
+            }
+        }
+        if begin > 0 && begin < g.ps.len() && g.ps[begin] < g.ps[begin - 1] { g.ordered = false }
+    }
+    if g.ordered { return }
+    let order: Vec<u64> = []
+    for i in 0..g.ps.len() { order.push((g.ps[i].to_u64() << 32) | i) }
+    order.sort()
+    g.ps = in_order(g.ps, order)
+    g.fs = in_order(g.fs, order)
+    if places { g.at = in_order(g.at, order); g.n = in_order(g.n, order) }
+}
+
+priv fn in_order(xs: Vec<u32>, order: Vec<u64>) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(xs.len())
+    for o in order { out.push(xs[o & 0xffff_ffff]) }
+    out
+}
+
+/// Adds a list whose first step counts from passage `start`, in or before document `from_doc`.
+priv fn gather_list(part: Part, list: [u8], spots: [u8], start: u32, from_doc: u64, places: bool, mut g: Gathered) {
+    let p = start
+    let doc = from_doc
+    let x: u64 = 0
+    let y: u64 = 0
+    while x < list.len {
+        let v = read_num(list, mut x)
+        p += v >> 1
+        let f = if v & 1 == 0 { 1 } else { read_num(list, mut x) }
+        if p >= part.first[doc + 1] { doc += place_of(part.first[doc..part.first.len()], p + 1) - 1 }
+        let old = part.first[doc]
+        let from = y
+        if places { skip_nums(spots, mut y, if p == old { f / NAME_WEIGHT } else { f }) }
+        if part.to[doc] == NONE { continue }
+        g.ps.push(part.to[doc] + (p - old))
+        g.fs.push(f)
+        if places {
+            g.at.push(g.bytes.len().to_u32())
+            g.n.push((y - from).to_u32())
+            g.bytes.push_bytes(spots[from..y])
+        }
+    }
+}

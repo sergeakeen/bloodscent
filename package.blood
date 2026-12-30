@@ -4,7 +4,7 @@
 /// network connection.
 Package {
     name: "bloodscent"
-    version: "0.6.0"
+    version: "0.7.0"
     entry: "bloodscent.main"
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio, .Tty]
     deps: [

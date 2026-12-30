@@ -15,6 +15,11 @@ test "file kinds follow the extension" {
     assert kind_of("trailing.") == .None
 }
 
+test "files that hold secrets are never read" {
+    for name in ["env", ".env", "prod.env", ".env.local", "app.env.example", "credentials.json", "Secrets.YAML", "aws-credentials.csv", "client_secret_12.apps.json"] { assert kind_of(name) is .None }
+    for name in ["environment.md", "secrets-of-rome.pdf", "secretary.txt", "credentials.md", "envelope.txt"] { assert kind_of(name) is .Some(_) }
+}
+
 test "plain text accepts UTF-8, UTF-16 and Windows-1252, and refuses binary" {
     assert extract_plain("caf\u{e9}").text == "caf\u{e9}"
     assert extract_plain([0x63, 0x61, 0x66, 0xE9]).text == "caf\u{e9}"
@@ -239,7 +244,7 @@ priv fn made_up(d: u64) -> Vec<str> {
     list
 }
 
-priv fn words_with(ids: [u64], quick: bool) -> Vec<u8> {
+priv fn words_with(ids: [u64]) -> Vec<u8> {
     let m = new_maker()
     for d in ids {
         m.document(d.to_i64())
@@ -247,13 +252,31 @@ priv fn words_with(ids: [u64], quick: bool) -> Vec<u8> {
         m.passage(list[0], "")
         for i in 1..list.len() { m.passage("", list[i]) }
     }
-    m.finish(quick, { || true })
+    m.finish({ || true })
+}
+
+/// The large file made of `files`, without the documents `gone` of the first.
+priv fn large_of(files: Vec<Vec<u8>>, gone: [u64]) -> Vec<u8> needs { std.sys.Env, std.sys.Fs } {
+    try {
+        std.test.with_temp_dir("bloodscent", { dir =>
+            let maps: Vec<std.ReadMap> = []
+            defer close_maps(move maps)
+            let skip: Vec<Vec<bool>> = []
+            for f in files {
+                let none = Vec.filled<bool>(num_at(f.view_of(), 4).to_u64(), false)
+                if skip.len() == 0 { for i in 0..none.len() { for d in gone { if num_at(f.view_of(), num_at(f.view_of(), 36).to_u64() + i * 4).to_u64() == d { none[i] = true } } } }
+                skip.push(none)
+                maps.push(std.ReadMap.from_vec(f))
+            }
+            if merge_words("$dir/w", maps, skip, { _ => true })? { std.sys.Fs.read("$dir/w")? } else { [] }
+        })?
+    } catch { _ => [] }
 }
 
 /// Every answer as text: documents, their scores, how many files, whether complete.
 priv fn answers(mut w: Words) -> str {
     let out = ""
-    for q in ["apple", "pear", "plum pear", "app*", "tart plum", "word35", "word35 word36", "p* tart", "file"] {
+    for q in ["apple", "pear", "plum pear", "app*", "tart plum", "word35", "word35 word36", "p* tart", "file", "\"pear pear\"", "\"apple pear pear plum\"", "\"apple tart\" fig", "\"file 35\"", "\"word35 apple\"", "apple-p*", "pear-pear-f*", "apple-w*"] {
         for whole in [false, true] {
             let Some(x) = w.find(parse_query(q).terms.view_of(), [], 12, whole) else { return "$q has no answer" }
             out.push("$q ${x.1} ${x.2}:")
@@ -265,38 +288,89 @@ priv fn answers(mut w: Words) -> str {
 }
 
 test "common words, a second file and changed documents don't change the answers" {
-    let all: Vec<u64> = []
-    let most: Vec<u64> = []
-    let some: Vec<u64> = []
-    for d in 1..700u64 { all.push(d); if d % 90 == 0 { some.push(d) } else { most.push(d) } }
-    let plain = make_words(std.ReadMap.from_vec(words_with(all.view_of(), true)), std.ReadMap.empty(), [], (1, 0, 0))
-    let whole = make_words(std.ReadMap.from_vec(words_with(all.view_of(), false)), std.ReadMap.empty(), [], (1, 0, 0))
-    // Documents that are new, and documents that the large file has too, as they were before.
-    let added = make_words(std.ReadMap.from_vec(words_with(most.view_of(), false)), std.ReadMap.from_vec(words_with(some.view_of(), true)), [], (1, 2, 3))
-    let ids: Vec<u32> = []
-    for d in some { ids.push(d.to_u32()) }
-    let changed = make_words(std.ReadMap.from_vec(words_with(all.view_of(), false)), std.ReadMap.from_vec(words_with(some.view_of(), true)), ids, (1, 2, 3))
-    assert plain.ready && whole.ready && added.ready && changed.ready
-    let want = answers(mut plain)
-    assert want.contains("word35 1 true: 35\n") && want.contains("word35 word36 2 false: 35 36\n")
-    assert answers(mut whole) == want
-    assert answers(mut added) == want
-    assert answers(mut changed) == want
-    Words.close(move plain); Words.close(move whole); Words.close(move added); Words.close(move changed)
+    provide { std.sys.Host } {
+        let all: Vec<u64> = []
+        let most: Vec<u64> = []
+        let some: Vec<u64> = []
+        for d in 1..700u64 { all.push(d); if d % 90 == 0 { some.push(d) } else { most.push(d) } }
+        let large = large_of([words_with(all.view_of())], [])
+        let plain = make_words(std.ReadMap.from_vec(words_with(all.view_of())), std.ReadMap.empty(), [], (1, 0, 0))
+        let whole = make_words(std.ReadMap.from_vec(large), std.ReadMap.empty(), [], (1, 0, 0))
+        // Documents that are new, and documents that the large file has too, as they were before.
+        let added = make_words(std.ReadMap.from_vec(large_of([words_with(most.view_of())], [])), std.ReadMap.from_vec(words_with(some.view_of())), [], (1, 2, 3))
+        let ids: Vec<u32> = []
+        for d in some { ids.push(d.to_u32()) }
+        let changed = make_words(std.ReadMap.from_vec(large), std.ReadMap.from_vec(words_with(some.view_of())), ids, (1, 2, 3))
+        assert plain.ready && whole.ready && added.ready && changed.ready
+        let want = answers(mut plain)
+        assert want.contains("word35 1 true: 35\n") && want.contains("word35 word36 2 false: 35 36\n")
+        // "word35 apple" would run from one passage into the next.
+        assert want.contains("\"pear pear\" 233 true:") && want.contains("\"file 35\" 1 true: 35\n") && want.contains("\"word35 apple\" 0 ") && want.contains("apple-p* 299 true:")
+        assert answers(mut whole) == want
+        assert answers(mut added) == want
+        assert answers(mut changed) == want
+        Words.close(move plain); Words.close(move whole); Words.close(move added); Words.close(move changed)
+    }
+}
+
+test "a large word file is the same whatever it is made of" {
+    provide { std.sys.Host } {
+        let all: Vec<u64> = []
+        let third: Vec<Vec<u64>> = [[], [], []]
+        let some: Vec<u64> = []
+        let more: Vec<u64> = []
+        for d in 1..2000u64 { all.push(d); more.push(d); third[d % 3].push(d); if d % 7 == 0 { some.push(d) } }
+        for d in 2000..2300u64 { more.push(d) }
+        let want = large_of([words_with(all.view_of())], [])
+        assert want.len() > 0 && side_of(want.view_of()) is .Some(_)
+        // Pieces whose documents alternate.
+        assert large_of([words_with(third[0].view_of()), words_with(third[1].view_of()), words_with(third[2].view_of())], []) == want
+        // The large file from before, some of its documents read again.
+        assert large_of([want.clone(), words_with(some.view_of())], some.view_of()) == want
+        // Documents that are no longer there, and with them words that nothing else has.
+        assert large_of([large_of([words_with(more.view_of())], [])], more.view_of()[1999..more.len()]) == want
+        assert large_of([want.clone()], all.view_of()).len() == 0
+    }
 }
 
 test "a word file that is not whole is not used" {
-    let bytes = words_with([1, 2, 3], false)
-    assert side_of(bytes.view_of()) is .Some(_)
-    assert side_of(bytes.view_of()[0..bytes.len() - 1]) is .None && side_of(bytes.view_of()[0..50]) is .None && side_of([]) is .None
-    bytes[0] = 0
-    assert side_of(bytes.view_of()) is .None
-    assert phrase_has_no_answer()
+    provide { std.sys.Host } {
+        let bytes = large_of([words_with([1, 2, 3])], [])
+        assert side_of(bytes.view_of()) is .Some(_)
+        assert side_of(bytes.view_of()[0..bytes.len() - 1]) is .None && side_of(bytes.view_of()[0..50]) is .None && side_of([]) is .None
+        bytes[0] = 0
+        assert side_of(bytes.view_of()) is .None
+    }
 }
 
-priv fn phrase_has_no_answer() -> bool {
-    let w = make_words(std.ReadMap.from_vec(words_with([1, 2, 3], false)), std.ReadMap.empty(), [], (1, 0, 0))
-    let none = w.find(parse_query("\"apple fig\"").terms.view_of(), [], 5, false) is .None
-    Words.close(move w)
-    none
+test "nearly all text of removed files goes also when the index can't be made smaller" {
+    provide { std.sys.Host } {
+        let left = try {
+            std.test.with_temp_dir("bloodscent", { dir =>
+                let path = "$dir/index.db"
+                let bytes: Vec<u8> = []
+                {
+                    let db = open_index(path)?
+                    defer bsqlite.Database.close(move db)
+                    for i in 0..60 { let _ = db.exec("INSERT INTO parts(id, page, line, heading) VALUES ($i, 1, 1, 'pangolin ${"and so on ".repeat(i * 9)}')")? }
+                    let _ = db.exec("DELETE FROM parts WHERE id < 59")?
+                    let free = int_query(mut db, "PRAGMA freelist_count", [])?
+                    wipe_free(mut db)?
+                    assert free > 0
+                    assert int_query(mut db, "PRAGMA freelist_count", [])? >= free
+                }
+                bytes = std.sys.Fs.read(path)?
+                std.text.from_utf8_lossy(bytes.view_of()).split("pangolin").len()
+            })?
+        } catch { _ => 0 }
+        // One row is still there; 59 are gone. Pages in use can keep a trace, see `shrink_index`.
+        assert left >= 2 && left < 6
+    }
+}
+
+test "word files that nothing uses are leftovers" {
+    for rest in ["400", "8-500-3-900"] { assert name_is_leftover(rest, 500, 700, 9, false, 1000) }
+    for rest in ["500", "700", "600", "900", "9-500-3-900", "x"] { assert !name_is_leftover(rest, 500, 700, 9, false, 1000) }
+    assert name_is_leftover("600", 500, 700, 9, false, 3_600_000_001_000)
+    assert name_is_leftover("500", 0, 0, 0, true, 1000)
 }

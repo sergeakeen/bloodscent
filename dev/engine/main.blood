@@ -1,5 +1,6 @@
 /// `engine DB BLOODSCENT COMMAND...`, one line of output per command:
 ///   add:FOLDER  find:QUERY  look:QUERY (the best file)  write:FILE=TEXT  remove:FILE
+///   forget:FOLDER  about:
 ///   until:QUERY=N  repeats the search whenever the engine says so, until it finds N files
 ///   queries:FILE   each line up to a tab: first time, then the best of five, in microseconds
 ///   limit:N        files per search, 200 as in the window
@@ -60,6 +61,11 @@ priv fn obey(line: str, mut e: Ears, asks: std.sync.Channel<bloodscent.Ask>, new
     let left = rest[0..eq].clone()
     let right = if eq < rest.len() { rest[eq + 1..rest.len()].clone() } else { "" }
     match line[0..cut] {
+        "forget" => { let _ = asks.try_send(.Remove { folder: rest }) },
+        "about" => {
+            let _ = asks.try_send(.About)
+            loop { match news.recv_timeout(5_000_000_000) { .Ok(.About { path: p, bytes, unread }) => { say("about $p: $bytes bytes, $unread unread"); return }, .Ok(_) => {}, .Err(_) => { say("NO ANSWER to about"); return } } }
+        },
         "add" => { let _ = asks.try_send(.Add { folder: rest }) },
         "write" => {
             let bytes: Vec<u8> = []

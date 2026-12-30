@@ -20,7 +20,18 @@ def words():
         if random.random()<.15: q.append('xyzzyq')
         if random.random()<.2: q.append(random.choice(['type:pdf','type:txt','in:doc','after:2020','-the','-error']))
         out.append(' '.join(q))
-    return out+['the','error','e*','th*','договор','договор гараж','счет','cafe','zoe','resume naive',"don't",'state-of-the-art','"garage"','"the end"','the who','type:pdf','ru*','7*']
+    # Phrases: words that follow each other, also only in part, with an open end, or beside another word.
+    while len(out)<130:
+        w=re.findall(r'\w+',c.execute('select c1 from words_content where id=?',(random.choice(ids),)).fetchone()[0])
+        if len(w)<6: continue
+        n=random.choice([2,2,3,3,5]); i=random.randrange(len(w)-n); q=w[i:i+n]; k=random.random()
+        if k<.1: q[-1]='xyzzyq'
+        elif k<.2: q=q[::-1]
+        if random.random()<.25: q[-1]=q[-1][:max(1,len(q[-1])//2)]; q='-'.join(q)+'*'
+        else: q='"'+' '.join(q)+'"'
+        if q[0]!='"' and ':' in q: continue
+        out.append(q+random.choice(['','','',' '+w[i+n],' '+w[0][:2]+'*',' type:txt',' "of the"',' -the']))
+    return out+['"of the"','"in the"','"the the"','of-t*','a-*','"1 2"','"file name" "of the"','"new tangerine contract"','"tangerine error"','the','error','e*','th*','договор','договор гараж','счет','cafe','zoe','resume naive',"don't",'state-of-the-art','"garage"','"the end"','the who','type:pdf','ru*','7*']
 def ask(a):
     q,o=a; r=run('search',q,'--json',*o); return (r.returncode,r.stdout or r.stderr)
 def compare(name,want=None):

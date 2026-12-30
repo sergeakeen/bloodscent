@@ -89,7 +89,7 @@ pub fn Kind.label(k: Kind) -> str {
 }
 
 /// Lower-case extensions read as plain text, each between spaces.
-priv const TEXT_EXTENSIONS: str = " txt text md markdown mdx rst org adoc asciidoc tex bib log csv tsv json jsonl ndjson yaml yml toml ini cfg conf env properties xml css scss sass less js mjs cjs jsx ts tsx vue svelte py pyi rb php pl pm lua r jl java kt kts scala groovy gradle c h cc cpp cxx hpp hh hxx cs fs vb go rs swift m mm zig nim d dart ex exs erl hrl hs ml mli clj cljs lisp el scm sql sh bash zsh fish ps1 psm1 bat cmd awk sed asm s v vhd blood proto graphql gql tf hcl cmake make mk dockerfile patch diff srt vtt ics vcf "
+priv const TEXT_EXTENSIONS: str = " txt text md markdown mdx rst org adoc asciidoc tex bib log csv tsv json jsonl ndjson yaml yml toml ini cfg conf properties xml css scss sass less js mjs cjs jsx ts tsx vue svelte py pyi rb php pl pm lua r jl java kt kts scala groovy gradle c h cc cpp cxx hpp hh hxx cs fs vb go rs swift m mm zig nim d dart ex exs erl hrl hs ml mli clj cljs lisp el scm sql sh bash zsh fish ps1 psm1 bat cmd awk sed asm s v vhd blood proto graphql gql tf hcl cmake make mk dockerfile patch diff srt vtt ics vcf "
 
 /// The reader for `name`, by extension; `.None` for files bloodscent doesn't index.
 pub fn kind_of(name: str) -> Option<Kind> {
@@ -104,6 +104,7 @@ pub fn kind_of(name: str) -> Option<Kind> {
     }
     let ext = lower[at + 1..lower.len()]
     if ext.is_empty() { return .None }
+    if holds_secrets(lower, ext) { return .None }
     if ext == "pdf" { return .Some(.Pdf) }
     if ext == "xlsx" || ext == "xlsm" { return .Some(.Xlsx) }
     if ext == "pptx" || ext == "pptm" { return .Some(.Pptx) }
@@ -112,6 +113,15 @@ pub fn kind_of(name: str) -> Option<Kind> {
     if ext == "docx" || ext == "docm" { return .Some(.Docx) }
     if TEXT_EXTENSIONS.contains(" $ext ") { return .Some(.Text) }
     .None
+}
+
+/// Files such as `prod.env`, `.env.local`, `credentials.json` and `secrets.yaml`. The index keeps the
+/// text of files, so passwords and keys must not get into it.
+priv fn holds_secrets(lower: str, ext: str) -> bool {
+    if ext == "env" || lower.contains(".env.") { return true }
+    if !" json jsonl yaml yml toml ini cfg conf properties xml csv txt ".contains(" $ext ") { return false }
+    for w in ["credential", "credentials", "secret", "secrets", "client_secret", "service-account", "service_account"] { if lower.starts_with("$w.") || lower.ends_with("$w.$ext") || lower.starts_with("client_secret_") { return true } }
+    false
 }
 
 pub fn extract(kind: Kind, data: [u8]) -> Extracted {

@@ -132,6 +132,8 @@ priv struct Walk {
     priv jobs: Vec<Job>
     /// Folders and files that could not be looked at; what the index has for them stays.
     priv unreadable: Vec<str>
+    /// Whether it was stopped, so that not all was seen.
+    priv stopped: bool
 }
 
 priv fn skip_dir(name: str) -> bool {
@@ -139,10 +141,12 @@ priv fn skip_dir(name: str) -> bool {
 }
 
 /// Lists the files under `root` that bloodscent can read. Hidden files are left out and links aren't followed.
-priv fn walk_folder(root: str) -> Walk needs { std.sys.Fs } {
-    let found = Walk { jobs: [], unreadable: [] }
+/// Asks `go` before each folder; when it says no, what was found is not all.
+priv fn walk_folder(root: str, go: () -> bool) -> Walk needs { std.sys.Fs } {
+    let found = Walk { jobs: [], unreadable: [], stopped: false }
     let stack: Vec<str> = [root.clone()]
     while stack.try_pop() is .Some(dir) {
+        if !go() { found.stopped = true; break }
         let entries = std.sys.Fs.list(dir) catch { _ => { found.unreadable.push(dir); continue } }
         for e in entries {
             if e.hidden || e.name.starts_with(".") { continue }
@@ -182,11 +186,14 @@ pub struct Summary {
 }
 
 /// Brings the index up to date with `root`: reads new and changed files, forgets deleted ones.
-/// Calls `on_wave` with the files read or removed so far and in all; it returns whether to go on. What
+/// Calls `on_wave` with the files read or removed so far and in all, both 0 while it looks for them;
+/// it returns whether to go on. What
 /// was read before stopping stays in the index. The index is closed while folders and files are read.
 pub fn index_folder(path: str, exe: str, root: str, on_wave: (u64, u64) -> bool) -> Summary needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
     let t0 = std.perf.now_ns()
-    let found = walk_folder(root)
+    let found = walk_folder(root, { || on_wave(0, 0) })
+    // What wasn't seen may still be there.
+    if found.stopped { return Summary { added: 0, unchanged: 0, removed: 0, failed: 0, check_ms: (std.perf.now_ns() - t0) / 1_000_000, skipped_folders: [] } }
     let known: Map<str, Known> = Map.new()
     let rows = known_files(path)?
     let gone: Vec<i64> = []
@@ -339,13 +346,92 @@ pub fn drop_all_docs(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsql
 }
 
 /// Gives the space of removed documents back to the disk: SQLite keeps it in the file, and with it
-/// what the documents said. Needs up to as much free space as the index has left.
+/// what the documents said. Needs up to as much free space as the index has left. With more than
+/// about 1 GiB left bsqlite can't do it; then the space stays in the file for later, and nearly all
+/// of the text goes: bits can stay in pages that other documents still use.
+/// In both cases the full-text table keeps single words of removed documents and their places until
+/// FTS5 merges that part of it: bsqlite refuses `optimize` (issue 11862 of Blood).
 pub fn shrink_index(path: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
     let db = open_writer(path)?
     defer bsqlite.Database.close(move db)
-    let _ = db.exec("VACUUM")?
-    // The word file has what the documents said too: `keep_words` makes a new one.
-    let _ = db.exec("DELETE FROM facts WHERE name = 'words_main'")?
+    // The word file has what the documents said too: `keep_words` makes a new one without them,
+    // also without the pieces of one that wasn't finished.
+    let _ = db.exec("DELETE FROM facts WHERE name = 'words_build'")?
+    let _ = db.exec("UPDATE facts SET value = -1 WHERE name = 'words_seq'")?
+    // Trying it with a large one keeps everyone out of the index for a long time, for nothing.
+    let shrunk = if !can_shrink(mut db)? { false } else { try { let _ = db.exec("VACUUM")?; true } catch { bsqlite.Error.ResourceLimit => false, e => fail e } }
+    if !shrunk { wipe_free(mut db)? }
+}
+
+/// Whether what is in use is little enough for bsqlite's `VACUUM`.
+priv fn can_shrink(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    (int_query(mut db, "PRAGMA page_count", [])? - int_query(mut db, "PRAGMA freelist_count", [])?) * int_query(mut db, "PRAGMA page_size", [])? < 900_000_000
+}
+
+/// Bytes in one row of zeros, and rows in one change to the index.
+priv const WIPE_BYTES: i64 = 8_000_000
+priv const WIPE_ROWS: u64 = 25
+
+/// Writes zeros over the free pages of the index, by filling them with a table that goes again.
+priv fn wipe_free(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let size = int_query(mut db, "PRAGMA page_size", [])?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS filler(id INTEGER PRIMARY KEY, zeros BLOB NOT NULL)")?
+    loop {
+        let free = int_query(mut db, "PRAGMA freelist_count", [])? * size
+        if free <= 0 { break }
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        for _i in 0..WIPE_ROWS {
+            // The last rows take one page each.
+            let n = std.num.min<i64>(free, WIPE_BYTES)
+            if n <= 0 { break }
+            let _ = db.exec("INSERT INTO filler(zeros) VALUES (zeroblob($n))")?
+            free -= n
+        }
+        let _ = db.exec("COMMIT")?
+    }
+    let _ = db.exec("DROP TABLE filler")?
+}
+
+/// Takes a folder off the list. Its files go with `finish_forgetting`, also after a restart.
+pub fn start_forgetting(path: str, root: str) needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_writer(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    let _ = db.exec_params("DELETE FROM roots WHERE path = ?1", [bsqlite.OwnedVal.text(root)])?
+    let _ = db.exec("INSERT OR REPLACE INTO facts(name, value) VALUES ('forgetting', 1)")?
+    let _ = db.exec("COMMIT")?
+}
+
+/// Removes the files that are in none of `roots`, when a folder was taken off the list. Returns how
+/// many; stops early when `on_group` says so, and goes on the next time.
+pub fn finish_forgetting(path: str, roots: [str], on_group: (u64, u64) -> bool) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let wanted = {
+        let db = open_reader(path)?
+        defer bsqlite.Database.close(move db)
+        int_query(mut db, "SELECT count(*) FROM facts WHERE name = 'forgetting'", [])? > 0
+    }
+    if !wanted { return 0 }
+    let rows = known_files(path)?
+    let ids: Vec<i64> = []
+    for i in 0..rows.len() { if roots.len == 0 || !within(cell_str(rows, i, 0), roots) { ids.push(cell_int(rows, i, 1)) } }
+    if ids.len() == rows.len() { drop_all_docs(path)?; clean_words(path, []) }
+    else if !drop_docs(path, ids.view_of(), { done => on_group(done, ids.len()) })? { return 0 }
+    // When this fails, for example because the disk is full, what the files said is still there: the
+    // next check tries again, and the others needn't wait for it.
+    let gone = try { shrink_index(path)?; true } catch { _ => false }
+    if !gone { return ids.len() }
+    let db = open_writer(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("DELETE FROM facts WHERE name = 'forgetting'")?
+    ids.len()
+}
+
+/// The size of the index on the disk, with its word files.
+pub fn index_size(path: str) -> u64 needs { std.sys.Fs } {
+    let dir = folder_of(path, on_windows())
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir) catch { _ => return 0 } { if e.name.starts_with(name_of(path)) { n += (std.sys.Fs.stat(inside(dir, e.name, on_windows())) catch { _ => continue }).len } }
+    n
 }
 
 /// Shrinks an index that is mostly empty, as versions before 0.6 left it after `forget`.
@@ -355,7 +441,7 @@ pub fn trim_index(path: str) needs { std.sys.Clock, std.sys.Fs } {
             let db = open_reader(path)?
             defer bsqlite.Database.close(move db)
             let free = int_query(mut db, "PRAGMA freelist_count", [])?
-            free > 5000 && free * 2 > int_query(mut db, "PRAGMA page_count", [])?
+            free > 5000 && free * 2 > int_query(mut db, "PRAGMA page_count", [])? && can_shrink(mut db)?
         }
         if mostly { shrink_index(path)? }
     } catch { _ => {} }

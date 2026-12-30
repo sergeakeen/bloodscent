@@ -1,10 +1,10 @@
 /// The command line.
 namespace bloodscent
 
-priv const VERSION: str = "0.6.0"
+priv const VERSION: str = "0.7.0"
 
 priv const USAGE: str = """
-bloodscent 0.6.0 - private full-text search for your documents
+bloodscent 0.7.0 - private full-text search for your documents
 
   bloodscent index FOLDER...    index folders, or bring them up to date
   bloodscent update             bring every indexed folder up to date
@@ -163,14 +163,14 @@ priv fn run(argv: [str]) -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, s
             let _ = prepare_index(path, roots.view_of())?
             for r in roots { let _ = update_one(path, r)? }
             trim_index(path)
-            let _ = finish_check(path, { || true })?
+            let _ = finish_check(path, { _ => true })?
             0
         },
         "update" => {
             need_index(path)?
             for r in prepare_index(path, [])? { let _ = update_one(path, r)? }
             trim_index(path)
-            let _ = finish_check(path, { || true })?
+            let _ = finish_check(path, { _ => true })?
             0
         },
         "watch" => {
@@ -241,7 +241,7 @@ priv fn watch(path: str, added: [str]) needs { std.sys.Clock, std.sys.Fs, std.sy
                 }
             }
             let t2 = std.perf.now_ns()
-            if !keep_words(path, { || true })? { check_ms += (std.perf.now_ns() - t2) / 1_000_000 }
+            if !keep_words(path, { _ => true })? { check_ms += (std.perf.now_ns() - t2) / 1_000_000 }
             if first { std.sys.Stdio.eprintln("Watching for changes. Press Ctrl+C to stop.") }
             first = false
         } catch {
@@ -273,6 +273,7 @@ priv fn update_one(path: str, root: str) -> u64 needs { std.sys.Clock, std.sys.F
     let t0 = std.perf.now_ns()
     let progress = std.sys.Stdio.is_tty(2)
     let sum = index_folder(path, std.sys.Process.self_path()?, root, { done, total =>
+        if total == 0 { return true }
         if progress { std.sys.Stdio.eprintln("  $done of $total files") }
         true
     })?
@@ -312,6 +313,6 @@ priv fn forget_folder(path: str, root: str) needs { std.sys.Clock, std.sys.Fs, s
     })? }
     // Forgotten all the same when this fails, only the file stays large.
     shrink_index(path) catch { e => std.sys.Stdio.eprintln("The index could not be made smaller: ${db_message(e)}") }
-    let _ = keep_words(path, { || true })?
+    let _ = keep_words(path, { _ => true })?
     std.sys.Stdio.write_out("Forgot ${ids.len()} files of $root. The files themselves were not touched.\n")?
 }

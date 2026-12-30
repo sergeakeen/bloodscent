@@ -12,6 +12,10 @@ pub enum Ask {
     /// The passages of one file.
     Look { seq: u64, text: str, doc: i64 }
     Add { folder: str }
+    /// Take a folder out of the index.
+    Remove { folder: str }
+    /// Where the index is and how large.
+    About
     /// The index may have changed.
     Renew
 }
@@ -25,10 +29,17 @@ pub enum News {
     Reading { done: u64, total: u64 }
     /// A check finished: the index now matches the folders.
     Current { files: u64, folders: Vec<str>, read: u64, removed: u64, ms: u64 }
+    /// The large word file is being made; until it is done, searches take longer. 100 at the end.
+    Making { percent: u64 }
+    /// `unread`: files without searchable text.
+    About { path: str, bytes: u64, unread: u64 }
     /// Searches now see a newer index.
     Renewed
     Trouble { text: str }
 }
+
+/// What comes in for the next check.
+pub enum Change { Add(str), Remove(str) }
 
 /// The wait before the next check, after `ms` spent looking for changes (reading files doesn't
 /// count): at most about 5% of the time goes to looking, so large or slow folders are checked less often.
@@ -137,7 +148,7 @@ priv fn Shelf.find(mut s: Shelf, q: Query, limit: u64) -> Option<Found> {
 
 /// Runs until `asks` is closed.
 pub fn run_engine(path: str, exe: str, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    let adds: std.sync.Channel<str> = std.sync.Channel.new(0)
+    let adds: std.sync.Channel<Change> = std.sync.Channel.new(0)
     scope {
         let checks = fork { run_checks(path, exe, adds, asks, news) }
         run_searches(path, asks, adds, news)
@@ -149,17 +160,20 @@ pub fn run_engine(path: str, exe: str, asks: std.sync.Channel<Ask>, news: std.sy
 
 /// Answers what the window asks. Only the newest search and file matter: the others were typed or
 /// clicked over.
-priv fn run_searches(path: str, asks: std.sync.Channel<Ask>, adds: std.sync.Channel<str>, news: std.sync.Channel<News>) needs { std.sys.Clock, std.sys.Fs } {
+priv fn run_searches(path: str, asks: std.sync.Channel<Ask>, adds: std.sync.Channel<Change>, news: std.sync.Channel<News>) needs { std.sys.Clock, std.sys.Fs } {
     let shelf = open_shelf(path)
     loop {
         let find: Option<Ask> = .None
         let look: Option<Ask> = .None
         let renew = false
+        let about = false
         let open = true
         let next: Option<Ask> = .Some(asks.recv() catch { std.sync.ChannelClosed { .. } => break })
         while next is .Some(ask) {
             match ask {
-                .Add { folder } => { let _ = adds.try_send(folder.clone()) },
+                .Add { folder } => { let _ = adds.try_send(.Add(folder.clone())) },
+                .Remove { folder } => { let _ = adds.try_send(.Remove(folder.clone())) },
+                .About => { about = true },
                 .Renew => { renew = true },
                 .Find { .. } => { find = .Some(ask.clone()) },
                 .Look { .. } => { look = .Some(ask.clone()) },
@@ -191,6 +205,10 @@ priv fn run_searches(path: str, asks: std.sync.Channel<Ask>, adds: std.sync.Chan
                 if search_file(mut db, mut shelf.words, typed_query(text), doc, PER_FILE)? is .Some(hit) { let _ = news.try_send(.File { seq, hit }) }
             } catch { std.sys.IoError { path: at, kind } => { let _ = news.try_send(.Trouble { text: "$at: $kind" }) }, e => { let _ = news.try_send(.Trouble { text: db_message(e) }) } }
         }
+        if about {
+            let unread = try { count_unread(path)? } catch { _ => 0 }
+            let _ = news.try_send(.About { path: path.clone(), bytes: index_size(path), unread })
+        }
         // After the answers: opening takes a moment. The window then repeats its search.
         if renew && shelf.is_old(path) {
             Shelf.close(move shelf)
@@ -201,9 +219,16 @@ priv fn run_searches(path: str, asks: std.sync.Channel<Ask>, adds: std.sync.Chan
     Shelf.close(move shelf)
 }
 
+priv fn count_unread(path: str) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return 0 }
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    int_query(mut db, "SELECT count(*) FROM docs WHERE state <> 0", [])?.to_u64()
+}
+
 /// Compares the folders with the index again and again until `adds`, which brings new ones, is closed.
-priv fn run_checks(path: str, exe: str, adds: std.sync.Channel<str>, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
-    let waiting: Vec<str> = []
+priv fn run_checks(path: str, exe: str, adds: std.sync.Channel<Change>, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let waiting: Vec<Change> = []
     let check_ms: u64 = 0
     if std.sys.Fs.exists(path) catch { _ => false } { trim_index(path) }
     loop {
@@ -215,7 +240,7 @@ priv fn run_checks(path: str, exe: str, adds: std.sync.Channel<str>, asks: std.s
         // be written, it stays in the list.
         let pause = if waiting.len() > 0 { 200 } else { pause_after(check_ms) }
         match adds.recv_timeout(pause * 1_000_000) {
-            .Ok(folder) => waiting.push(folder.clone()),
+            .Ok(change) => waiting.push(change.clone()),
             .Err(.Timeout) => {},
             .Err(.Closed) => return,
         }
@@ -223,26 +248,35 @@ priv fn run_checks(path: str, exe: str, adds: std.sync.Channel<str>, asks: std.s
 }
 
 /// Returns the milliseconds spent looking for changes.
-priv fn check_folders(path: str, exe: str, mut waiting: Vec<str>, adds: std.sync.Channel<str>, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
+priv fn check_folders(path: str, exe: str, mut waiting: Vec<Change>, adds: std.sync.Channel<Change>, asks: std.sync.Channel<Ask>, news: std.sync.Channel<News>) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { bsqlite.Error, std.sys.IoError } {
     let t0 = std.perf.now_ns()
     if waiting.len() == 0 && !std.sys.Fs.exists(path)? {
         let _ = news.try_send(.Current { files: 0, folders: [], read: 0, removed: 0, ms: 0 })
         return 0
     }
-    let roots = prepare_index(path, waiting.view_of())?
+    let added: Vec<str> = []
+    for w in waiting { if w is .Add(f) { added.push(f.clone()) } }
+    let roots = prepare_index(path, added.view_of())?
+    for w in waiting { if w is .Remove(f) { start_forgetting(path, f)? } }
     waiting.clear()
+    roots = prepare_index(path, [])?
+    let forgotten = finish_forgetting(path, roots.view_of(), { done, total => let _ = news.try_send(.Reading { done, total }); take_adds(adds, mut waiting) })?
+    if forgotten > 0 { let _ = asks.try_send(.Renew) }
+    clean_leftovers(path)?
     let read: u64 = 0
-    let removed: u64 = 0
+    let removed = forgotten
     let check_ms: u64 = 0
     // Whether to go on: the window is still open. Folders chosen meanwhile wait for the next check.
     let going = true
     let told = false
     for r in roots {
         let sum = index_folder(path, exe, r, { done, total =>
-            let _ = news.try_send(.Reading { done, total })
+            if total > 0 { let _ = news.try_send(.Reading { done, total }) }
             // When there is much to read, searches should find what is there already.
             if done >= 200 && !told { told = true; let _ = asks.try_send(.Renew) }
             going = take_adds(adds, mut waiting)
+            // A folder that is to go needn't be read to the end.
+            for w in waiting { if w is .Remove(_) { going = false } }
             going
         })?
         read += sum.added + sum.failed
@@ -255,14 +289,19 @@ priv fn check_folders(path: str, exe: str, mut waiting: Vec<str>, adds: std.sync
     let _ = news.try_send(.Current { files, folders: roots, read, removed, ms: (std.perf.now_ns() - t0) / 1_000_000 })
     let t1 = std.perf.now_ns()
     // With many files this takes minutes. A folder chosen meanwhile comes first; the next check makes the file.
-    let made = keep_words(path, { || take_adds(adds, mut waiting) && waiting.len() == 0 })?
+    let shown: u64 = 0
+    let made = keep_words(path, { percent =>
+        if percent != shown { shown = percent; let _ = news.try_send(.Making { percent }) }
+        take_adds(adds, mut waiting) && waiting.len() == 0
+    })?
+    if shown > 0 { let _ = news.try_send(.Making { percent: 100 }) }
     // Also when nothing was done here: another bloodscent may have changed the index.
     let _ = asks.try_send(.Renew)
     // When it can't be made, trying again must not take up all the time.
     if made { check_ms } else { check_ms + (std.perf.now_ns() - t1) / 1_000_000 }
 }
 
-/// Moves newly chosen folders into `waiting`; `false` when the window is closed.
-priv fn take_adds(adds: std.sync.Channel<str>, mut waiting: Vec<str>) -> bool {
+/// Moves folders newly chosen or taken out into `waiting`; `false` when the window is closed.
+priv fn take_adds(adds: std.sync.Channel<Change>, mut waiting: Vec<Change>) -> bool {
     loop { match adds.try_recv() { .Ok(f) => waiting.push(f.clone()), .Err(.Empty) => return true, .Err(.Closed) => return false } }
 }

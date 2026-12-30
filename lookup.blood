@@ -10,7 +10,7 @@ namespace bloodscent
 priv struct Side {
     priv docs: u64, priv passages: u64, priv words: u64, priv starts: u64, priv tokens: u64
     /// Where the parts of the file begin, in the order of `WordsMaker.finish`.
-    priv at: [u64; 16]
+    priv at: [u64; 18]
 }
 
 priv const P_LISTS: u64 = 0
@@ -28,6 +28,9 @@ priv const P_PTOP: u64 = 11
 priv const P_TOPS: u64 = 12
 priv const P_TBLOB: u64 = 13
 priv const P_PBLOB: u64 = 14
+priv const P_SPOTS: u64 = 15
+priv const P_QPOST: u64 = 16
+priv const P_END: u64 = 17
 
 /// What one word found. For each document: the highest its weight can be, and where its passages
 /// are, either in `ps` and `fs` or still in the file.
@@ -49,7 +52,7 @@ pub linear struct Words {
     priv finds: Vec<Finds>, priv sums: Sums
 }
 
-priv fn no_side() -> Side { Side { docs: 0, passages: 0, words: 0, starts: 0, tokens: 0, at: [0; 16] } }
+priv fn no_side() -> Side { Side { docs: 0, passages: 0, words: 0, starts: 0, tokens: 0, at: [0; 18] } }
 
 pub fn no_words() -> Words {
     Words { ready: false, stamp: (0, 0, 0), main: std.ReadMap.empty(), extra: std.ReadMap.empty(), a: no_side(), b: no_side(), ids: [], first: [], gone: [], changed: false, passages: 0, avg: 1.0, drags: [], finds: [], sums: Sums { acc: [], bits: [] } }
@@ -73,8 +76,8 @@ priv fn side_of(d: [u8]) -> Option<Side> {
     s.words = num_at(d, 12).to_u64()
     s.starts = num_at(d, 16).to_u64()
     s.tokens = num_at(d, 20).to_u64() | (num_at(d, 24).to_u64() << 32)
-    for i in 0..16u64 { s.at[i] = num_at(d, 32 + i * 4).to_u64(); if i > 0 && s.at[i] < s.at[i - 1] { return .None } }
-    if s.at[0] != HEAD * 4 || s.at[15] != d.len || s.at[P_FIRST] - s.at[P_IDS] != s.docs * 4 || s.at[P_TOFF] - s.at[P_SIZE] != s.passages * 4 || s.at[P_COUNT] - s.at[P_TPOST] != (s.words + 1) * 4 { return .None };
+    for i in 0..18u64 { s.at[i] = num_at(d, 32 + i * 4).to_u64(); if i > 0 && s.at[i] < s.at[i - 1] { return .None } }
+    if s.at[0] != HEAD * 4 || s.at[P_END] != d.len || s.at[P_END] - s.at[P_QPOST] != (s.words + 1) * 4 || s.at[P_FIRST] - s.at[P_IDS] != s.docs * 4 || s.at[P_TOFF] - s.at[P_SIZE] != s.passages * 4 || s.at[P_COUNT] - s.at[P_TPOST] != (s.words + 1) * 4 { return .None };
     .Some(s)
 }
 
@@ -193,20 +196,136 @@ priv fn start_entry(d: [u8], s: Side, key: [u8]) -> Option<u64> {
     if lo < s.starts && std.bytes.cmp(name_in(d, s.at[P_POFF], s.at[P_PBLOB], lo), key) is .Equal { .Some(lo) } else { .None }
 }
 
-/// The one word a term stands for, as it is in the index, and whether longer words count too.
-/// `.None` for terms of several words: only the full-text table knows which words are neighbours.
-priv fn single_word(t: Term) -> Option<(Vec<u8>, bool)> {
+/// The words a term stands for, one after the other, as they are in the index, and whether longer
+/// words count too for the last. Empty when there is no letter or digit in it.
+priv fn words_in(t: Term) -> (Vec<Vec<u8>>, bool) {
     let text = t.text.clone()
     let prefix = t.prefix
     if !t.exact && !t.prefix { if russian_stem(t.text) is .Some(stem) { text = stem; prefix = true } }
     let data: [u8] = text
     let i: u64 = 0
     let word: Vec<u8> = []
-    if !next_word(data, mut i, mut word) { return .None }
-    let more: Vec<u8> = []
-    if next_word(data, mut i, mut more) { return .None }
-    stem_of(mut word);
-    .Some((word, prefix))
+    let out: Vec<Vec<u8>> = []
+    while next_word(data, mut i, mut word) { stem_of(mut word); out.push(word.clone()) }
+    (out, prefix)
+}
+
+/// Where a phrase may begin: the passage and the number of the word in it, in order.
+priv struct Starts { priv ps: Vec<u32>, priv qs: Vec<u32>, priv hit: Vec<bool> }
+
+/// Goes through a list of passages and the places of the word in them. `back`: how many words of the
+/// phrase come before this one. `collect` puts every place into `s`; otherwise those in `s` that have
+/// the word are marked, from `c` on. `p`: what the first passage is counted from; `name`: the passage
+/// with the file's name, or NONE when the list has several documents.
+priv fn Words.trace(w: Words, list: [u8], spots: [u8], p: u32, name: u32, back: u32, collect: bool, mut s: Starts, mut c: u64) {
+    let x: u64 = 0
+    let y: u64 = 0
+    let doc: u64 = 0
+    let at = p
+    while x < list.len {
+        let v = read_num(list, mut x)
+        at += v >> 1
+        let n: u32 = 1
+        if v & 1 == 1 {
+            n = read_num(list, mut x)
+            let named = if name != NONE { at == name } else { doc += place_of(w.first[doc..w.first.len()], at); w.first[doc] == at }
+            if named { n = n / NAME_WEIGHT }
+        }
+        if !collect {
+            while c < s.ps.len() && s.ps[c] < at { c += 1 }
+            if c == s.ps.len() { return }
+            if s.ps[c] != at { skip_nums(spots, mut y, n); continue }
+        }
+        let q: u32 = 0
+        let k = c
+        for _i in 0..n {
+            q += read_num(spots, mut y)
+            if q < back { continue }
+            if collect { s.ps.push(at); s.qs.push(q - back); continue }
+            while k < s.ps.len() && s.ps[k] == at && s.qs[k] < q - back { k += 1 }
+            if k < s.ps.len() && s.ps[k] == at && s.qs[k] == q - back { s.hit[k] = true }
+        }
+    }
+}
+
+/// `trace` for word `i` of one of the files.
+priv fn Words.trace_word(w: Words, second: bool, i: u64, back: u32, collect: bool, mut s: Starts) {
+    let side = if second { w.b } else { w.a }
+    let d = if second { w.extra.view_of() } else { w.main.view_of() }
+    let list = d[side.at[P_LISTS] + num_at(d, side.at[P_TPOST] + i * 4).to_u64()..side.at[P_LISTS] + num_at(d, side.at[P_TPOST] + i * 4 + 4).to_u64()]
+    let spots = d[side.at[P_SPOTS] + num_at(d, side.at[P_QPOST] + i * 4).to_u64()..side.at[P_SPOTS] + num_at(d, side.at[P_QPOST] + i * 4 + 4).to_u64()]
+    let c: u64 = 0
+    if num_at(d, side.at[P_TTOP] + i * 4) == NONE { w.trace(list, spots, if second { w.a.passages.to_u32() } else { 0 }, NONE, back, collect, mut s, mut c); return }
+    // Only the large file has common words.
+    let x: u64 = 0
+    let docs = read_num(list, mut x)
+    let body = read_num(list, mut x).to_u64()
+    body += x
+    let y: u64 = 0
+    let places = read_num(spots, mut y).to_u64()
+    places += y
+    let doc: u64 = 0
+    for _i in 0..docs {
+        doc += read_num(list, mut x).to_u64()
+        let n = read_num(list, mut x).to_u64()
+        x += 1
+        let m = read_num(spots, mut y).to_u64()
+        let first = w.first[doc]
+        let wanted = collect && !w.gone[doc]
+        if !collect {
+            while c < s.ps.len() && s.ps[c] < first { c += 1 }
+            if c == s.ps.len() { return }
+            wanted = s.ps[c] < w.first[doc + 1]
+        }
+        if wanted { w.trace(list[body..body + n], spots[places..places + m], first, first, back, collect, mut s, mut c) }
+        body += n
+        places += m
+    }
+}
+
+/// `gather` for a phrase: `list` has at least two words, one after the other. The rarest says where
+/// the phrase may begin, and the others which of these places are left.
+priv fn Words.gather_phrase(w: Words, mut f: Finds, list: Vec<Vec<u8>>, prefix: bool, ok: [bool]) {
+    f.docs.clear(); f.high.clear(); f.from.clear(); f.to.clear(); f.filed.clear(); f.ps.clear(); f.fs.clear()
+    let hits: u64 = 0
+    for second in [false, true] {
+        let side = if second { w.b } else { w.a }
+        if side.words == 0 { continue }
+        let d = if second { w.extra.view_of() } else { w.main.view_of() }
+        // Word, the entries that count for it, their passages.
+        let plan: Vec<(u64, u64, u64, u64)> = []
+        for k in 0..list.len() {
+            let from = seek_word(d, side, list[k], false)
+            let open = prefix && k + 1 == list.len()
+            let to = if open { seek_word(d, side, list[k], true) } else if from < side.words && std.bytes.cmp(name_in(d, side.at[P_TOFF], side.at[P_TBLOB], from), list[k]) is .Equal { from + 1 } else { from }
+            if from == to { break }
+            // A beginning can't be the first: its words would each give their own places.
+            plan.push((k, from, to, if open { std.u64.MAX } else { num_at(d, side.at[P_COUNT] + from * 4).to_u64() }))
+        }
+        if plan.len() < list.len() { continue }
+        plan.sort_by_key { x => x.3 }
+        let s = Starts { ps: [], qs: [], hit: [] }
+        for j in 0..plan.len() {
+            let x = plan[j]
+            if j == 0 { w.trace_word(second, x.1, x.0.to_u32(), true, mut s); continue }
+            if s.ps.len() == 0 { break }
+            s.hit = Vec.filled<bool>(s.ps.len(), false)
+            for i in x.1..x.2 { w.trace_word(second, i, x.0.to_u32(), false, mut s) }
+            let kept: u64 = 0
+            for i in 0..s.ps.len() { if s.hit[i] { s.ps[kept] = s.ps[i]; s.qs[kept] = s.qs[i]; kept += 1 } }
+            s.ps.truncate(kept)
+            s.qs.truncate(kept)
+        }
+        let begin = f.ps.len()
+        let doc: u64 = 0
+        for p in s.ps {
+            let n = f.ps.len()
+            if n == begin || f.ps[n - 1] != p { doc += place_of(w.first[doc..w.first.len()], p); f.ps.push(p); f.fs.push(0) }
+            f.fs[f.fs.len() - 1] += if w.first[doc] == p { NAME_WEIGHT } else { 1 }
+        }
+        hits += w.settle(mut f, begin, ok)
+    }
+    f.rarity = rarity_of(w.passages, hits)
 }
 
 /// Puts the documents that have the word into `f`. `ok`: which may be found, empty for all.
@@ -407,16 +526,16 @@ priv fn offer(mut best: Vec<Best>, b: Best, limit: u64) {
 /// when only the full-text table can tell. `whole`: with all their passages; else with the best one.
 pub fn Words.find(mut w: Words, terms: [Term], ok: [bool], limit: u64, whole: bool) -> Option<(Vec<Candidate>, u64, bool)> {
     if !w.ready || terms.len == 0 || limit == 0 { return .None }
-    let asked: Vec<(Vec<u8>, bool)> = []
-    for t in terms { let Some(x) = single_word(t) else { return .None }; asked.push(x) }
+    let asked: Vec<(Vec<Vec<u8>>, bool)> = []
+    for t in terms { let x = words_in(t); if x.0.len() == 0 { return .None }; asked.push(x) }
     let n = asked.len()
     let out: Vec<Candidate> = []
-    if n == 1 && ok.len == 0 && !w.changed && !whole && limit <= TOPS {
-        if w.ready_answer(asked[0].0, asked[0].1, limit) is .Some(x) { return .Some((x.0.clone(), x.1, true)) }
+    if n == 1 && asked[0].0.len() == 1 && ok.len == 0 && !w.changed && !whole && limit <= TOPS {
+        if w.ready_answer(asked[0].0[0], asked[0].1, limit) is .Some(x) { return .Some((x.0.clone(), x.1, true)) }
     }
     let finds = std.mem.take(mut w.finds)
     while finds.len() < n { finds.push(Finds { docs: [], high: [], from: [], to: [], filed: [], ps: [], fs: [], rarity: 0.0 }) }
-    for k in 0..n { w.gather(mut finds[k], asked[k].0, asked[k].1, ok) }
+    for k in 0..n { if asked[k].0.len() == 1 { w.gather(mut finds[k], asked[k].0[0], asked[k].1, ok) } else { w.gather_phrase(mut finds[k], asked[k].0, asked[k].1, ok) } }
     let pages: Vec<Page> = []
     // Files with every word: walk the shortest list and look for each in the others.
     let docs: Vec<u32> = []

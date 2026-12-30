@@ -54,9 +54,42 @@ find "$CACHE" -type f -mtime +30 -delete
 # Three functions that Zig's Windows libraries leave out.
 printf 'LIBRARY api-ms-win-core-synch-l1-2-0.dll\nEXPORTS\nWaitOnAddress\nWakeByAddressAll\nWakeByAddressSingle\n' > "$W/synch.def"
 "$ZIG" dlltool -m i386:x86-64 -d "$W/synch.def" -l "$W/synch.lib"
-# blood0.res holds the manifest: UTF-8, long paths and sharp text on scaled screens.
-link() { p=$1 out=$2; shift 2; "$ZIG" cc -target x86_64-windows-gnu -s -Wl,--stack,8388608 "$W/$p"/obj/*.obj "$W/glue.c" "$W/$p/ir/blood0.res" "$W/synch.lib" "$@" -lws2_32 -lbcrypt -lntdll -o "$out"; }
+# blood0.res holds the manifest: UTF-8, long paths and sharp text on scaled screens. It also names the
+# program "blood0", which Task Manager would show, so that part (type 16) is replaced by ours.
+VERSION=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -1)
+name_it() {
+    cat > "$W/$1.rc" <<EOF
+1 VERSIONINFO
+FILEVERSION $(echo "$VERSION" | tr . ,),0
+PRODUCTVERSION $(echo "$VERSION" | tr . ,),0
+FILEOS 0x40004
+FILETYPE 1
+{
+  BLOCK "StringFileInfo" { BLOCK "040904B0" {
+    VALUE "FileDescription", "$2"
+    VALUE "ProductName", "bloodscent"
+    VALUE "OriginalFilename", "$3"
+    VALUE "FileVersion", "$VERSION"
+    VALUE "ProductVersion", "$VERSION"
+  } }
+  BLOCK "VarFileInfo" { VALUE "Translation", 0x409, 1200 }
+}
+EOF
+    "$ZIG" rc /:no-preprocess "$W/$1.rc" "$W/$1-name.res"
+    python3 -I - "$W/$1/ir/blood0.res" "$W/$1.res" <<'EOF'
+import struct, sys
+b = open(sys.argv[1], 'rb').read(); out = b''; at = 0
+while at < len(b):
+    data, head = struct.unpack_from('<II', b, at); end = (at + head + data + 3) & ~3
+    if b[at + 8:at + 12] != struct.pack('<HH', 0xFFFF, 16): out += b[at:end]
+    at = end
+open(sys.argv[2], 'wb').write(out)
+EOF
+}
+name_it cli "bloodscent (command line)" bloodscent.exe
+name_it window bloodscent bloodscent-window.exe
+link() { p=$1 out=$2; shift 2; "$ZIG" cc -target x86_64-windows-gnu -s -Wl,--stack,8388608 "$W/$p"/obj/*.obj "$W/glue.c" "$W/$p.res" "$W/$p-name.res" "$W/synch.lib" "$@" -lws2_32 -lbcrypt -lntdll -o "$out"; }
 link cli bloodscent.exe
 # dwmapi goes before dcomp: both offer DwmFlush, but dcomp.dll has it only on some versions of Windows.
-link window bloodscent-window.exe -Wl,--subsystem,windows -ld3d12 -ldxgi -ldwrite -ldwmapi -ldcomp -limm32 -lshell32 -lole32 -loleaut32 -ldxguid -luuid -luser32 -lgdi32
+link window bloodscent-window.exe -Wl,--subsystem,windows -ld3d12 -ldxgi -ldwrite -ldwmapi -ldcomp -limm32 -lshell32 -lshlwapi -lole32 -loleaut32 -ldxguid -luuid -luser32 -lgdi32
 ls -l bloodscent.exe bloodscent-window.exe

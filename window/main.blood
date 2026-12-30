@@ -9,47 +9,55 @@ priv const CHOOSE_VERB: str = "__choose"
 priv const SHOW_VERB: str = "__show"
 priv const OPEN_VERB: str = "__open"
 
-/// `native/open.c`.
-extern service Shell { fn open_document(path: [u8]) -> i32 = "bloodscent_open_document"; }
-
 /// What the window needs from the system.
 pub enum Errand { Open(str), Show(str), ChooseFolder }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost, Shell, ui.desktop.DesktopSys, ui.desktop.Host = ui.desktop.Host.Live } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, ui.WindowHost } {
         let argv = std.os.args()
+        if argv.len() == 1 && argv[0] == CHOOSE_VERB {
+            let picked: Option<Vec<str>> = .None
+            provide { std.Unsafe } { provide { Windows } { picked = pick_folders("Choose a folder to search") } }
+            let .Some(list) = picked else { return 1 }
+            std.sys.Stdio.write_out(std.json.encode(list)) catch { _ => return 1 }
+            return 0
+        }
+        if argv.len() == 2 && (argv[0] == SHOW_VERB || argv[0] == OPEN_VERB) {
+            let done = false
+            provide { std.Unsafe } { provide { Windows } { done = if argv[0] == SHOW_VERB { reveal(argv[1]) } else { open_document(argv[1]) } } }
+            return if done { 0 } else { 1 }
+        }
         // The window reads documents in copies of itself, so a damaged file can't take it down.
         if argv.len() > 0 && argv[0] == bloodscent.WORKER_VERB {
             bloodscent.run_worker(argv.view_of()[1..argv.len()]) catch { _ => return 1 }
             return 0
         }
-        if argv.len() == 1 && argv[0] == CHOOSE_VERB { return print_chosen_folders() }
-        if argv.len() == 2 && argv[0] == SHOW_VERB {
-            ui.desktop.reveal_file(argv[1]) catch { _ => return 1 }
-            return 0
-        }
-        if argv.len() == 2 && argv[0] == OPEN_VERB { return if Shell.open_document(argv[1]) == 0 { 0 } else { 1 } }
         let path = bloodscent.default_db() ?? { std.sys.Stdio.eprintln("bloodscent: no home folder found"); return 2 }
         let exe = std.sys.Process.self_path() catch { _ => { std.sys.Stdio.eprintln("bloodscent: can't find its own program file"); return 2 } }
         let asks: std.sync.Channel<bloodscent.Ask> = std.sync.Channel.new(0)
         let news: std.sync.Channel<bloodscent.News> = std.sync.Channel.new(0)
         let errands: std.sync.Channel<Errand> = std.sync.Channel.new(0)
+        let ended: std.sync.Channel<bool> = std.sync.Channel.new(0)
         let code = scope {
-            let engine = fork { bloodscent.run_engine(path, exe, asks, news) }
+            let engine = fork { bloodscent.run_engine(path, exe, asks, news); let _ = ended.try_send(true) }
             let helper = fork { run_errands(exe, errands, asks, news) }
             let code = show(asks, news, errands)
-            // The engine stops after the files it is reading now.
             std.sync.Channel.close(errands)
             std.sync.Channel.close(asks)
-            std.tasks.Task.join_ok(move engine)
+            // The engine stops at the next good moment, which can be far away in a large index. Without the
+            // window, the program would keep others out of the index until then. Ending in the middle is
+            // safe: a change to the index counts as a whole or not at all, and the next start goes on.
+            let _ = ended.recv_timeout(1_000_000_000)
             // The helper may be waiting for a folder dialog; that closes together with this program.
             std.sys.Process.exit(code)
+            std.tasks.Task.join_ok(move engine)
             std.tasks.Task.join_ok(move helper)
             code
         }
         std.sync.Channel.release(move asks)
         std.sync.Channel.release(move news)
         std.sync.Channel.release(move errands)
+        std.sync.Channel.release(move ended)
         code
     }
 }
@@ -110,11 +118,21 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, asks: std.sync.
             if s.ticks == 2 { cmds.focus(ui.key("root").child("top").child("query")) }
             while news.try_recv() is .Ok(n) { if hear(mut s, move n) { ask(mut s, asks) } }
             let busy = s.answered < s.seq || s.reading is .Some || !s.ready
+            if s.settings && s.ticks % 8 == 0 { let _ = asks.try_send(.About) }
             // Often enough for the scroll bars to follow the wheel.
             cmds.after(std.time.millis(if busy || s.left.most > 0.0 || s.right.most > 0.0 { 30 } else { 250 }), .Tick)
         },
-        .Typed(text) => { s.query = text; ask(mut s, asks) },
-        .Clear => { s.query = ""; s.hits = []; s.chosen = 0; s.shown = .None; ask(mut s, asks) },
+        .Typed(text) => { s.query = text; s.settings = false; ask(mut s, asks) },
+        .Clear => { if s.query.is_empty() { s.kind = 0 }; s.query = ""; s.hits = []; s.chosen = 0; s.shown = .None; ask(mut s, asks) },
+        .Settings(on) => { s.settings = on; s.removing = .None; if on { let _ = asks.try_send(.About) } else { cmds.focus(ui.key("root").child("top").child("query")) } },
+        .Only(i) => { s.kind = i; s.hits = []; s.chosen = 0; s.shown = .None; ask(mut s, asks); cmds.focus(ui.key("root").child("top").child("query")) },
+        .AskRemove(i) => { s.removing = .Some(i) },
+        .Keep => { s.removing = .None },
+        .Remove(i) => {
+            s.removing = .None
+            if i < s.folders.len() { let _ = asks.try_send(.Remove { folder: s.folders[i].clone() }); let left: Vec<str> = []; for k in 0..s.folders.len() { if k != i { left.push(s.folders[k].clone()) } }; s.folders = left }
+        },
+        .ShowIndex => { if !s.index_path.is_empty() { let _ = errands.try_send(.Show(s.index_path.clone())) } },
         .Pick(i) => choose(mut s, i),
         .Step(by) => {
             let to = s.chosen.to_i64() + by
@@ -129,13 +147,13 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>, asks: std.sync.
             if pane == .Files { s.goto_left = .Some(to * s.left.most) } else { s.goto_right = .Some(to * s.right.most) }
         },
     }
-    if wanted(mut s) is .Some(doc) { let _ = asks.try_send(.Look { seq: s.seq, text: s.query.clone(), doc }) }
+    if wanted(mut s) is .Some(doc) { let _ = asks.try_send(.Look { seq: s.seq, text: request(s), doc }) }
     move cmds
 }
 
 priv fn ask(mut s: State, asks: std.sync.Channel<bloodscent.Ask>) {
     s.seq += 1
-    let _ = asks.try_send(.Find { seq: s.seq, text: s.query.clone(), limit: LIMIT })
+    let _ = asks.try_send(.Find { seq: s.seq, text: request(s), limit: LIMIT })
 }
 
 /// Runs until `errands` is closed.
@@ -149,14 +167,6 @@ priv fn run_errands(exe: str, errands: std.sync.Channel<Errand>, asks: std.sync.
         }
         if trouble is .Some(text) { let _ = news.try_send(.Trouble { text }) }
     }
-}
-
-/// Shows the folder dialog and prints what was chosen, one JSON list.
-priv fn print_chosen_folders() -> u8 needs { std.sys.Stdio, ui.desktop.Host } {
-    let options = ui.desktop.OpenFileOptions { title: .Some("Choose a folder to search"), can_choose_files: false, can_choose_directories: true, allows_multiple: true }
-    let picked = ui.desktop.open_files(options) catch { _ => return 1 }
-    std.sys.Stdio.write_out(std.json.encode(picked ?? [])) catch { _ => return 1 }
-    0
 }
 
 /// Runs a copy of this program with `args` and returns its output; `None` when it failed.

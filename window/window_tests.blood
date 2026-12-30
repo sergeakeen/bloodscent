@@ -74,3 +74,26 @@ test "trouble doesn't look like having no folders" {
 test "programs are never opened from the results" {
     assert runs_when_opened("C:\\a\\setup.BAT") && runs_when_opened("/a/x.js") && !runs_when_opened("C:\\a.js\\report.pdf") && !runs_when_opened("README")
 }
+
+test "the kind buttons narrow the search, also without a word" {
+    let s = State { query: "rent", kind: 1 }
+    assert request(s) == "type:pdf rent" && request(State { query: "rent" }) == "rent" && request(State { kind: 3 }) == "type:xlsx "
+    // The last word may still be half typed.
+    let q = bloodscent.typed_query(request(s))
+    assert q.kinds.len() == 1 && q.terms.len() == 1 && q.terms[0].prefix
+    for i in 1..KINDS.len { assert bloodscent.typed_query(request(State { kind: i })).kinds.len() == 1 }
+    assert hear(mut s, .Renewed) && hear(mut State { kind: 2 }, .Renewed) && !hear(mut State {}, .Renewed)
+}
+
+test "the settings show where the index is, how large, and what is being made" {
+    let s = State { ready: true, files: 2, folders: ["/x", "/y"], removing: .Some(1) }
+    let _ = hear(mut s, .About { path: "/i/index.db", bytes: 1_640_000_000, unread: 3 })
+    assert s.index_path == "/i/index.db" && size_text(s.index_bytes) == "1.6 GB" && size_text(380_600_000) == "380 MB" && size_text(300) == "1 KB"
+    let _ = hear(mut s, .Making { percent: 45 })
+    assert status_line(s).contains("Preparing fast search: 45%")
+    let _ = hear(mut s, .Making { percent: 100 })
+    assert status_line(s) == "2 files in 2 folders, up to date"
+    // The question belongs to a place in the list, so it goes when the list changes.
+    let _ = hear(mut s, .Current { files: 1, folders: ["/y"], read: 0, removed: 1, ms: 5 })
+    assert s.removing is .None
+}
